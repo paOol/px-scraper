@@ -19,6 +19,8 @@ How the three supported sites are doing as of 2026-12-03. All of this was tested
 | Zillow listing | Working. 3 of 3 live runs passed. | One direct request. Only tested on a home that isn't for sale. |
 | Amazon product | Partly working. You always get the product, but not always the price. | Amazon blocks the browser route in bursts, and the fallback finds the price on some products but not all of them. |
 
+Zillow's tested safe rate is 10 scrapes a minute, one at a time. On 2026-12-03, 253 scrapes at that pace (about 6 seconds apart, never more than 12 in any minute, 197 of them in one 25-minute run) all came back HTTP 200, with no block and no bot check. Nothing faster and nothing in parallel has been tested, so Zillow's actual limit isn't known.
+
 Amazon in a bit more detail:
 
 - Amazon sometimes answers a browser request with a page that has nothing on it but a "Continue shopping" button. It comes in bursts: in one stretch 6 of 7 requests got that page, and later the same day 10 of 10 went straight through. The service doesn't click the button (see [Limits](#limits-and-non-goals)).
