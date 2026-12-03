@@ -1,0 +1,297 @@
+"""The HTTP API, with the fetch layer mocked: auth, validation, every format, every error code, and `busy`."""
+
+import json
+import threading
+import unittest
+from unittest import mock
+
+from fastapi.testclient import TestClient
+
+from app import errors, fetch, main, render
+from app.config import ConfigError, Settings, settings
+
+KEY = {"authorization": "Bearer test-key"}
+URL = "https://site.test/dir/page?token=secret-token"
+HTML = (b'<html lang="en"><head><title>The title</title><script type="application/ld+json">{"@type": "Article", "name": "A"}</script></head>'
+        b'<body><main><h1>Heading</h1><p>Some <a href="/next">text</a>.</p><img src="/a.png" alt="A">' + b"<p>More text.</p>" * 100 + b"</main></body></html>")
+FORMATS = ["markdown", "text", "html", "clean_html", "json", "links", "images"]
+THREAD = json.dumps([
+    {"data": {"children": [{"kind": "t3", "data": {"id": "abc123", "subreddit": "test", "title": "A thread", "author": "poster", "created_utc": 1767225600,
+                                                    "score": 10, "num_comments": 1, "permalink": "/r/test/comments/abc123/a_thread/", "selftext": "Body",
+                                                    "is_self": True, "url": "https://www.reddit.com/r/test/comments/abc123/a_thread/"}}]}},
+    {"data": {"children": [{"kind": "t1", "data": {"id": "c1", "author": "reader", "body": "A comment", "score": 2, "created_utc": 1767225700, "replies": ""}}]}},
+]).encode()
+
+
+def html_page(body=HTML, url=URL, **more):
+    return fetch.Page(url, 200, "text/html", "utf-8", body, document=render.Document(body, url, "utf-8"), **more)
+
+
+class Api(unittest.TestCase):
+    def setUp(self):
+        self.client = TestClient(main.create_app(), raise_server_exceptions=False)
+
+    def patch(self, target, name, value):
+        patch = mock.patch.object(target, name, value)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def fetched(self, result):
+        """Make the fetch layer return a page, or raise an error, on every attempt."""
+        self.patch(fetch, "fetch_in", mock.Mock(side_effect=result) if isinstance(result, Exception) else mock.Mock(return_value=result))
+
+    def post(self, auth=KEY, **body):
+        return self.client.post("/v1/scrape", json=body, headers=auth)
+
+    def assert_error(self, response, status, code):
+        body = response.json()
+        self.assertEqual((response.status_code, body["ok"], body["error"]["code"]), (status, False, code), body)
+        self.assertEqual(set(body), {"ok", "error", "route", "elapsed_ms"})
+        self.assertEqual(set(body["error"]), {"code", "message", "status_code"})
+        return body
+
+    def test_health_needs_no_key(self):
+        response = self.client.get("/health", headers={"origin": "https://site.example"})
+        self.assertEqual((response.status_code, response.json()), (200, {"ok": True}))
+        self.assertFalse([name for name in response.headers if name.startswith("access-control-")], "no CORS headers")
+
+    def test_every_other_route_needs_the_key(self):
+        self.fetched(html_page())
+        for headers in [{}, {"authorization": "Bearer wrong"}, {"authorization": "Basic test-key"}, {"authorization": "test-key"}, {"authorization": "Bearer "}]:
+            with self.subTest(headers):
+                body = self.assert_error(self.post(auth=headers, url=URL), 401, "unauthorized")
+                self.assertIsNone(body["route"])
+        for path in ["/v1/scrape?url=https://site.test/", "/docs", "/openapi.json", "/nothing", "/health/more"]:
+            with self.subTest(path):
+                self.assert_error(self.client.get(path), 401, "unauthorized")
+        self.assertEqual(self.client.get("/v1/scrape", headers={}).headers["www-authenticate"], "Bearer")
+        self.assert_error(self.client.post("/health"), 401, "unauthorized")
+        self.assert_error(self.client.options("/v1/scrape", headers={"origin": "https://site.example", "access-control-request-method": "POST"}), 401, "unauthorized")
+        self.assertEqual(self.post(url=URL).status_code, 200)
+        self.assertEqual(self.post(auth={"authorization": "bearer test-key"}, url=URL).status_code, 200)
+        self.assertEqual(self.client.get("/docs", headers=KEY).status_code, 200)
+        self.assertIn("/v1/scrape", self.client.get("/openapi.json", headers=KEY).json()["paths"])
+        self.assert_error(self.client.get("/nothing", headers=KEY), 404, "not_found")
+        self.assert_error(self.client.put("/v1/scrape", headers=KEY), 405, "method_not_allowed")
+
+    def test_service_without_a_key(self):
+        self.fetched(html_page())
+        self.patch(settings, "api_key", "")
+        self.assertEqual(self.post(auth={}, url=URL).status_code, 200)
+
+    def test_invalid_requests(self):
+        self.fetched(html_page())
+        for body, part in [
+            ({}, "url"), ({"url": URL, "formats": ["pdf"]}, "formats"), ({"url": URL, "formats": []}, "formats"), ({"url": URL, "formats": "markdown"}, "formats"),
+            ({"url": URL, "unknown": 1}, "unknown"), ({"url": URL, "extractor": "ebay"}, "extractor"), ({"url": URL, "browser": "opera"}, "browser"),
+            ({"url": URL, "proxy": "http://127.0.0.1:8080"}, "proxy"), ({"url": URL, "proxy": "on"}, "the server has no proxies"),
+            ({"url": URL, "proxy_country": "xyz"}, "two-letter"), ({"url": URL, "proxy_country": "de"}, "no proxy entry has {country}"),
+            ({"url": URL, "timeout": 0}, "timeout must be from 1 to 90"), ({"url": URL, "timeout": 91}, "timeout"), ({"url": URL, "timeout": "soon"}, "timeout"),
+            ({"url": URL, "max_bytes": 100}, "max_bytes must be from 1024"), ({"url": URL, "max_bytes": 1 << 30}, "max_bytes"),
+            ({"url": URL, "headers": {"user-agent": "x"}}, "header 'user-agent' is not allowed"), ({"url": URL, "headers": {"cookie": "a=1\r\nx: y"}}, "cookie"),
+            ({"url": URL, "headers": ["cookie"]}, "headers"), ({"url": URL, "extractor": "reddit"}, "the reddit extractor does not match this URL"),
+            ({"url": URL, "only_main_content": "maybe"}, "only_main_content"),
+        ]:
+            with self.subTest(body):
+                self.assertIn(part, self.assert_error(self.post(**body), 400, "invalid_request")["error"]["message"])
+        self.assert_error(self.client.post("/v1/scrape", content=b"{not json", headers={**KEY, "content-type": "application/json"}), 400, "invalid_request")
+        self.assert_error(self.client.get("/v1/scrape", headers=KEY), 400, "invalid_request")
+        self.assert_error(self.client.get("/v1/scrape", params={"url": URL, "format": "pdf"}, headers=KEY), 400, "invalid_request")
+        self.assert_error(self.client.get("/v1/scrape", params={"url": URL, "headers": "cookie"}, headers=KEY), 400, "invalid_request")
+        fetch.fetch_in.assert_not_called()
+
+    def test_invalid_urls(self):
+        self.fetched(html_page())
+        for url in ["ftp://site.test/", "site.test", "http:///path", "http://site.test:99999/", "http://user:pass@site.test/", "http://site.test/" + "a" * 2048, ""]:
+            with self.subTest(url):
+                self.assert_error(self.post(url=url), 400, "invalid_url")
+        self.assert_error(self.client.get("/v1/scrape", params={"url": "file:///etc/passwd"}, headers=KEY), 400, "invalid_url")
+        fetch.fetch_in.assert_not_called()
+
+    def test_every_format(self):
+        self.fetched(html_page())
+        response = self.post(url=URL, formats=FORMATS)
+        body = response.json()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(list(body), ["ok", "url", "requested_url", "status_code", "content_type", "elapsed_ms", "route", "metadata", *FORMATS, "warnings"])
+        self.assertEqual((body["ok"], body["url"], body["requested_url"], body["status_code"], body["content_type"], body["warnings"]),
+                         (True, URL, URL, 200, "text/html", []))
+        self.assertEqual(body["route"], {"browser": "safari", "agent": None, "proxy": None, "challenge": False, "attempts": 1})
+        self.assertEqual((body["metadata"]["title"], body["metadata"]["lang"]), ("The title", "en"))
+        self.assertTrue(body["markdown"].startswith("# Heading\n\nSome [text](/next).\n\nMore text."))
+        self.assertTrue(body["text"].startswith("Heading\n\nSome text.\n\nMore text."))
+        self.assertEqual(body["html"], HTML.decode())
+        self.assertTrue(body["clean_html"].startswith('<main><h1>Heading</h1><p>Some <a href="https://site.test/next">text</a>.</p><img src="https://site.test/a.png" alt="A">'))
+        self.assertEqual(body["json"], {"extractor": "generic", "data": {"json_ld": [{"@type": "Article", "name": "A"}], "open_graph": {}, "twitter": {}, "meta": {}, "embedded": {}}})
+        self.assertEqual(body["links"], [{"url": "https://site.test/next", "text": "text"}])
+        self.assertEqual(body["images"], [{"url": "https://site.test/a.png", "alt": "A"}])
+        self.assertRegex(response.headers["x-request-id"], r"^[0-9a-f]{16}$")
+
+    def test_response_has_a_key_only_for_each_requested_format(self):
+        self.fetched(html_page())
+        self.assertEqual(set(self.post(url=URL).json()) & set(FORMATS), {"markdown"})
+        self.assertEqual(set(self.post(url=URL, formats=["links", "json", "links"]).json()) & set(FORMATS), {"links", "json"})
+        body = self.post(url=URL, formats=["json", "markdown"], extractor="none").json()
+        self.assertEqual((body["json"], body["warnings"]), (None, ["json is null: extractor=none turns off the json format"]))
+
+    def test_get_returns_only_the_content(self):
+        self.fetched(html_page())
+        for name, kind in [("markdown", "text/markdown; charset=utf-8"), ("text", "text/plain; charset=utf-8"), ("html", "text/html; charset=utf-8"),
+                           ("clean_html", "text/html; charset=utf-8"), ("json", "application/json"), ("links", "application/json"), ("images", "application/json")]:
+            with self.subTest(name):
+                response = self.client.get("/v1/scrape", params={"url": URL, "format": name}, headers=KEY)
+                self.assertEqual((response.status_code, response.headers["content-type"]), (200, kind))
+                expected = self.post(url=URL, formats=[name]).json()[name]
+                self.assertEqual(response.json() if kind == "application/json" else response.text, expected)
+        response = self.client.get("/v1/scrape", params={"url": URL}, headers=KEY)
+        self.assertTrue(response.text.startswith("# Heading"))
+        self.assertEqual(json.loads(response.headers["x-scrape-route"])["attempts"], 1)
+        self.assertEqual(json.loads(response.headers["x-scrape-url"]), URL)
+        self.assertNotIn("x-scrape-warnings", response.headers)
+
+    def test_get_takes_the_same_options(self):
+        self.fetched(html_page(truncated=True))
+        response = self.client.get("/v1/scrape", params={"url": URL, "format": "text", "only_main_content": "false", "extractor": "generic", "browser": "chrome",
+                                                           "proxy": "off", "fallbacks": "false", "solve_challenges": "false", "timeout": "5", "max_bytes": "2048",
+                                                           "headers": '{"accept-language": "it"}', "embedded_data": "true"}, headers=KEY)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(json.loads(response.headers["x-scrape-warnings"]), ["truncated at 2048 bytes"])
+        session, route, limits, target = fetch.fetch_in.call_args.args
+        self.assertEqual((route.browser, route.solve, limits.max_bytes, limits.headers, target), ("chrome", False, 2048, {"accept-language": "it"}, URL))
+
+    def test_error_codes(self):
+        for error, status, code in [
+            (errors.ForbiddenAddress("site.test is not a public address"), 403, "forbidden_address"),
+            (errors.Blocked("could not load the page: HTTP 403", 403), 422, "blocked"),
+            (errors.HttpError("could not load the page: HTTP 404", 404), 422, "http_error"),
+            (errors.NotText("not a text page: image/png"), 422, "not_text"),
+            (errors.TooManyRedirects("could not load the page: too many redirects"), 422, "too_many_redirects"),
+            (errors.DnsError("could not resolve site.test"), 422, "dns_error"),
+            (errors.ConnectionFailed("could not load the page: Connection refused"), 502, "connection_error"),
+            (errors.ProxyError("proxy-1 failed: the proxy asks for authentication", 407), 502, "proxy_error"),
+            (errors.Timeout("could not load the page: timed out"), 504, "timeout"),
+        ]:
+            with self.subTest(code):
+                self.fetched(error)
+                body = self.assert_error(self.post(url=URL), status, code)
+                self.assertEqual((body["error"]["message"], body["error"]["status_code"]), (error.message, error.status_code))
+                self.assertEqual((body["route"]["browser"], body["route"]["proxy"]), ("safari", None))
+                self.assertGreaterEqual(body["route"]["attempts"], 1)
+                self.assert_error(self.client.get("/v1/scrape", params={"url": URL}, headers=KEY), status, code)
+        self.fetched(errors.Blocked("could not load the page: HTTP 403", 403))
+        self.assertEqual(self.post(url=URL).json()["route"], {"browser": "safari", "agent": "imessage", "proxy": None, "challenge": False, "attempts": 3})
+
+    def test_internal_error_does_not_show_its_message(self):
+        self.fetched(RuntimeError("text from the page"))
+        with self.assertLogs("scraper", level="ERROR"):
+            response = self.post(url=URL)
+        self.assert_error(response, 500, "internal_error")
+        self.assertNotIn("text from the page", response.text)
+
+    def test_busy(self):
+        self.patch(settings, "max_concurrency", 1)
+        self.patch(settings, "queue_timeout", 0.2)
+        client = TestClient(main.create_app())
+        started, release = threading.Event(), threading.Event()
+
+        def slow(*args):
+            started.set()
+            release.wait(10)
+            return html_page()
+
+        self.patch(fetch, "fetch_in", slow)
+        first = []
+        thread = threading.Thread(target=lambda: first.append(client.post("/v1/scrape", json={"url": URL}, headers=KEY)))
+        thread.start()
+        self.assertTrue(started.wait(10))
+        response = client.post("/v1/scrape", json={"url": URL}, headers=KEY)
+        self.assert_error(response, 503, "busy")
+        self.assertEqual(response.headers["retry-after"], "1")
+        release.set()
+        thread.join(10)
+        self.assertEqual(first[0].status_code, 200)
+        self.assertEqual(client.post("/v1/scrape", json={"url": URL}, headers=KEY).status_code, 200, "the slot is free again")
+
+    def test_site_extractor(self):
+        thread = "https://www.reddit.com/r/test/comments/abc123/a_thread/"
+        self.fetched(fetch.Page("https://www.reddit.com/comments/abc123.json?raw_json=1&limit=500", 200, "application/json", "utf-8", THREAD))
+        body = self.post(url="https://redd.it/abc123", formats=["markdown", "text", "json", "html", "links"]).json()
+        self.assertEqual((body["url"], body["requested_url"], body["content_type"]), (thread, "https://redd.it/abc123", "application/json"))
+        self.assertEqual((body["json"]["extractor"], body["json"]["data"]["title"], body["json"]["data"]["comments"][0]["body"]), ("reddit_thread", "A thread", "A comment"))
+        self.assertEqual(body["markdown"], "# A thread\n\nr/test · u/poster · 10 points · 1 comments · 2026-01-01\n\nBody\n\n## Comments\n\n- **reader** (2): A comment")
+        self.assertEqual(body["text"], "A thread\n\nr/test · u/poster · 10 points · 1 comments · 2026-01-01\n\nBody\n\nComments\n\nreader (2): A comment")
+        self.assertEqual((body["html"], body["links"]), (None, []))
+        self.assertEqual(body["warnings"], ["html, links: no content, because the reddit_thread extractor read JSON and not a page. Use extractor=none to get the page HTML"])
+        self.assertEqual(body["metadata"]["title"], "A thread")
+        self.assertEqual((body["metadata"]["site_name"], body["metadata"]["canonical"], body["metadata"]["published_time"]), ("Reddit", thread, "2026-01-01T00:00:00Z"))
+        self.assertEqual(fetch.fetch_in.call_args.args[3], "https://www.reddit.com/comments/abc123.json?raw_json=1&limit=500")
+
+    def test_site_extractor_without_data_falls_back_to_the_page(self):
+        self.fetched(html_page(url="https://www.amazon.com/dp/B000000000"))
+        body = self.post(url="https://www.amazon.com/Some-Product/dp/B000000000?ref=x", formats=["json", "markdown"]).json()
+        self.assertEqual(fetch.fetch_in.call_args.args[3], "https://www.amazon.com/dp/B000000000")
+        self.assertEqual((body["json"]["extractor"], body["route"]["attempts"]), ("generic", 3))
+        self.assertEqual(body["warnings"], ["the amazon_product extractor found no data on this page: the output is from the generic extractor"])
+        # With extractor=generic and extractor=none, the URL is fetched as it is.
+        for extractor in ("generic", "none"):
+            self.post(url="https://www.amazon.com/Some-Product/dp/B000000000?ref=x", extractor=extractor)
+            self.assertEqual(fetch.fetch_in.call_args.args[3], "https://www.amazon.com/Some-Product/dp/B000000000?ref=x")
+
+    def test_log_line(self):
+        self.fetched(html_page())
+        with self.assertLogs("scraper", level="INFO") as logs:
+            self.post(url=URL)
+            self.fetched(errors.Blocked("could not load the page: HTTP 403", 403))
+            self.post(url=URL, headers={"cookie": "session=secret-cookie"}, fallbacks=False)
+        done, failed = [record.msg for record in logs.records]
+        self.assertEqual(set(done), {"event", "request_id", "host", "path", "status", "error", "route", "attempts", "elapsed_ms", "bytes", "warnings"})
+        self.assertEqual((done["host"], done["path"], done["status"], done["error"], done["attempts"], done["bytes"]), ("site.test", "/dir/page", 200, None, 1, len(HTML)))
+        self.assertEqual((failed["status"], failed["error"], failed["route"]["attempts"]), (403, "blocked", 1))
+        line = main.JsonLines().format(logs.records[0])
+        self.assertEqual(json.loads(line)["event"], "scrape")
+        for record in logs.records:
+            text = main.JsonLines().format(record)
+            for secret in ("secret-token", "secret-cookie", "test-key", "More text"):
+                self.assertNotIn(secret, text)
+
+
+class Configuration(unittest.TestCase):
+    def test_defaults(self):
+        found = Settings.from_env({})
+        self.assertEqual((found.api_key, found.allow_unauthenticated, found.max_concurrency, found.queue_timeout, found.default_timeout, found.max_timeout),
+                         ("", False, 4, 10, 30, 90))
+        self.assertEqual((found.max_bytes, found.max_redirects, found.fallbacks, found.challenge_seconds, found.challenge_kb), (10485760, 5, True, 10, 786432))
+        self.assertEqual((found.proxy_urls, found.proxy_mode, found.proxy_retries, found.log_level), ([], "off", 2, "info"))
+
+    def test_values(self):
+        found = Settings.from_env({"API_KEY": " key ", "PROXY_URLS": " http://a.test:1 , http://b.test:2,", "FALLBACKS": "false", "MAX_BYTES": "2048", "LOG_LEVEL": "DEBUG"})
+        self.assertEqual((found.api_key, found.proxy_urls, found.proxy_mode, found.fallbacks, found.max_bytes, found.log_level),
+                         ("key", ["http://a.test:1", "http://b.test:2"], "auto", False, 2048, "debug"))
+        self.assertEqual(Settings.from_env({"PROXY_URLS": "http://a.test:1", "PROXY_MODE": "always"}).proxy_mode, "always")
+
+    def test_values_that_the_service_cannot_use(self):
+        for env in [{"MAX_CONCURRENCY": "many"}, {"MAX_CONCURRENCY": "0"}, {"FALLBACKS": "maybe"}, {"PROXY_MODE": "sometimes"}, {"PROXY_MODE": "always"},
+                    {"LOG_LEVEL": "loud"}, {"MAX_BYTES": "10"}, {"DEFAULT_TIMEOUT": "100", "MAX_TIMEOUT": "90"}]:
+            with self.subTest(env), self.assertRaises(ConfigError):
+                Settings.from_env(env)
+
+    def test_service_refuses_to_start_without_a_key(self):
+        with self.assertRaises(ConfigError):
+            Settings.from_env({}).check_auth()
+        Settings.from_env({"ALLOW_UNAUTHENTICATED": "true"}).check_auth()
+        Settings.from_env({"API_KEY": "key"}).check_auth()
+        with mock.patch.object(settings, "api_key", ""), self.assertLogs("scraper", level="ERROR"), self.assertRaisesRegex(RuntimeError, "API_KEY is not set"):
+            with TestClient(main.create_app()):
+                pass
+        with mock.patch.object(settings, "api_key", ""), mock.patch.object(settings, "allow_unauthenticated", True), self.assertLogs("scraper", level="WARNING"):
+            with TestClient(main.create_app()) as client:
+                self.assertEqual(client.get("/health").json(), {"ok": True})
+
+    def test_service_refuses_to_start_with_a_bad_proxy(self):
+        with mock.patch.object(settings, "proxy_urls", ["ftp://proxy.test"]), self.assertLogs("scraper", level="ERROR"), self.assertRaisesRegex(RuntimeError, "PROXY_URLS entry 1"):
+            with TestClient(main.create_app()):
+                pass
+
+
+if __name__ == "__main__":
+    unittest.main()

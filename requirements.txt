@@ -1,0 +1,7 @@
+# Exact versions: the newest releases on 2026-12-02.
+curl_cffi==0.17.0
+lxml==6.2.1
+fastapi==0.165.0
+uvicorn==0.55.0
+# Mozilla's CA list. curl_cffi uses it to check certificates (see CA_BUNDLE in app/fetch.py).
+certifi==2026.11.20
