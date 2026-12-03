@@ -122,7 +122,7 @@ def from_listing(home, zpid, url):
         "living_area_sqft": home.get("livingArea") if home.get("livingArea") is not None else home.get("livingAreaValue"),
         "lot_size": lot,
         "lot_size_unit": lot_units if lot is not None else None,
-        "year_built": home.get("yearBuilt"),
+        "year_built": home.get("yearBuilt") if home.get("yearBuilt") is not None else facts.get("yearBuilt"),
         "home_type": home.get("homeType"),
         "hoa_fee": home.get("monthlyHoaFee") if home.get("monthlyHoaFee") is not None else facts.get("hoaFee"),
         "zestimate": home.get("zestimate"),

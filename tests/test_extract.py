@@ -465,6 +465,18 @@ class Zillow(unittest.TestCase):
         self.assertEqual(zillow.extract(html_page(next_data(NEW_LAYOUT), LISTING_URL)), zillow.extract(html_page(next_data(OLD_LAYOUT), LISTING_URL)),
                          "the object with the most fields for this zpid is the listing")
 
+    def test_year_built_is_read_from_the_facts_when_the_listing_has_none(self):
+        # Some listings have the year only in resoFacts.
+        home = {key: value for key, value in HOME.items() if key != "yearBuilt"}
+        home["resoFacts"] = {**HOME["resoFacts"], "yearBuilt": 1965}
+        data = zillow.extract(html_page(next_data({"props": {"pageProps": {"property": home}}}), LISTING_URL))
+        self.assertEqual((data["year_built"], data["facts"]["yearBuilt"]), (1965, 1965))
+        self.assertIn("- Year built: 1965\n", zillow.markdown(data))
+        both = zillow.extract(html_page(next_data({"props": {"pageProps": {"property": {**home, "yearBuilt": 1995}}}}), LISTING_URL))
+        self.assertEqual(both["year_built"], 1995, "the year of the listing comes first")
+        neither = zillow.extract(html_page(next_data({"props": {"pageProps": {"property": {**home, "resoFacts": HOME["resoFacts"]}}}}), LISTING_URL))
+        self.assertIsNone(neither["year_built"])
+
     def test_listing_of_another_home_is_not_used(self):
         other = "https://www.zillow.com/homedetails/9-Other-St/55555555_zpid/"
         self.assertIsNone(zillow.extract(html_page(next_data(OLD_LAYOUT), other)))
