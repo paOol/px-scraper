@@ -22,6 +22,13 @@ THREAD = json.dumps([
     {"data": {"children": [{"kind": "t1", "data": {"id": "c1", "author": "reader", "body": "A comment", "score": 2, "created_utc": 1767225700, "replies": ""}}]}},
 ]).encode()
 
+PRODUCT = "https://www.amazon.com/dp/B000000000"
+# An Amazon product page without the price block, as a link-preview agent gets it. The second page has only the title.
+WITHHELD = b'<html><body><span id="productTitle">A product</span><a id="bylineInfo">Brand: Example</a><div id="priceNotAvailable_feature_div">To see product details, add this item to your cart.</div></body></html>'
+BARE = b'<html><body><span id="productTitle">A product</span></body></html>'
+PRICED = b'<html><body><span id="productTitle">A product</span><span id="price_inside_buybox">$7.50</span></body></html>'
+GAP = "the page has no price and no availability: Amazon does not send them to each route"
+
 
 def html_page(body=HTML, url=URL, **more):
     return fetch.Page(url, 200, "text/html", "utf-8", body, document=render.Document(body, url, "utf-8"), **more)
@@ -39,6 +46,20 @@ class Api(unittest.TestCase):
     def fetched(self, result):
         """Make the fetch layer return a page, or raise an error, on every attempt."""
         self.patch(fetch, "fetch_in", mock.Mock(side_effect=result) if isinstance(result, Exception) else mock.Mock(return_value=result))
+
+    def routed(self, answer):
+        """Make the fetch layer answer by route: `answer(route)` gives a page or an error. Returns the list that gets (agent, proxy) of each attempt."""
+        tried = []
+
+        def fetch_in(session, route, limits, target):
+            tried.append((route.agent, route.proxy.label if route.proxy else None))
+            result = answer(route)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        self.patch(fetch, "fetch_in", fetch_in)
+        return tried
 
     def post(self, auth=KEY, **body):
         return self.client.post("/v1/scrape", json=body, headers=auth)
@@ -236,6 +257,34 @@ class Api(unittest.TestCase):
         for extractor in ("generic", "none"):
             self.post(url="https://www.amazon.com/Some-Product/dp/B000000000?ref=x", extractor=extractor)
             self.assertEqual(fetch.fetch_in.call_args.args[3], "https://www.amazon.com/Some-Product/dp/B000000000?ref=x")
+
+    def test_incomplete_data_is_the_answer_only_if_no_route_gives_more(self):
+        blocked = errors.Blocked("could not load the page: blocked by a bot check (Amazon)", 200)
+        withheld, bare, priced = html_page(WITHHELD, url=PRODUCT), html_page(BARE, url=PRODUCT), html_page(PRICED, url=PRODUCT)
+        # No proxy. The browser route is blocked, and Slackbot gets the page without the price. iMessage is not tried: it is an agent too.
+        tried = self.routed(lambda route: withheld if route.agent else blocked)
+        body = self.post(url=PRODUCT, formats=["json", "markdown"]).json()
+        self.assertEqual(tried, [(None, None), ("slackbot", None)])
+        self.assertEqual((body["ok"], body["json"]["extractor"], body["json"]["data"]["title"], body["json"]["data"]["price"]), (True, "amazon_product", "A product", None))
+        self.assertEqual((body["warnings"], body["markdown"]), ([GAP], "# A product\n\n- Brand: Example\n- ASIN: B000000000"))
+        self.assertEqual(body["route"], {"browser": "safari", "agent": "slackbot", "proxy": None, "challenge": False, "attempts": 2})
+        # Incomplete data from the browser route. The agents are tried, and the data with the most fields is the answer.
+        tried = self.routed(lambda route: bare if route.agent else withheld)
+        body = self.post(url=PRODUCT, formats=["json"]).json()
+        self.assertEqual(tried, [(None, None), ("slackbot", None), ("imessage", None)])
+        self.assertEqual((body["json"]["data"]["brand"], body["warnings"], body["route"]["agent"], body["route"]["attempts"]), ("Example", [GAP], None, 3))
+        # With a proxy, the browser route of a proxy session is next. Its complete page is the answer.
+        self.patch(settings, "proxy_urls", ["http://user-{session}:password@proxy.test:7000"])
+        self.patch(settings, "proxy_mode", "auto")
+        tried = self.routed(lambda route: priced if route.proxy and not route.agent else withheld if route.agent else blocked)
+        body = self.post(url=PRODUCT, formats=["json"]).json()
+        self.assertEqual(tried, [(None, None), ("slackbot", None), (None, "proxy-1")])
+        self.assertEqual((body["json"]["data"]["price"]["display"], body["warnings"], body["route"]["proxy"], body["route"]["attempts"]), ("$7.50", [], "proxy-1", 3))
+        # The proxy sessions are blocked too. The answer is the incomplete data, and no agent is tried again.
+        tried = self.routed(lambda route: withheld if route.agent else blocked)
+        body = self.post(url=PRODUCT, formats=["json"]).json()
+        self.assertEqual(tried, [(None, None), ("slackbot", None), (None, "proxy-1"), (None, "proxy-1")])
+        self.assertEqual((body["json"]["data"]["price"], body["warnings"], body["route"]["agent"], body["route"]["proxy"], body["route"]["attempts"]), (None, [GAP], "slackbot", None, 4))
 
     def test_log_line(self):
         self.fetched(html_page())

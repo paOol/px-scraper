@@ -8,6 +8,8 @@ A site extractor is a module with these functions:
 - markdown(data) and text(data): the output for the `markdown` and `text` formats
 - canonical(data) -> the URL to report
 - optional: metadata(data) -> values that replace the page's metadata
+- optional: incomplete(data) -> a warning when the data lacks its main fields, else None. The scrape
+  then tries the next routes, and gives this data only if no route gives complete data.
 - optional: indirect(url) and direct(url), for a URL whose redirect gives the real target
 """
 

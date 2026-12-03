@@ -3,6 +3,11 @@
 Amazon changes its markup often. Each field has a list of candidates, and the first value that is
 not empty wins. Every field is optional except the title: a page without #productTitle is not a
 product page (for example a CAPTCHA page, or a page with only a "continue shopping" button).
+
+Amazon sends a link-preview agent a product page without the price block. In its place, the page
+says "To see product details, add this item to your cart". The page that Slackbot gets still has
+the price and the stock text of the product in "Frequently bought together": see bundle_card().
+A page without the two is incomplete: see incomplete().
 """
 
 import json
@@ -171,6 +176,18 @@ def availability(root):
                      '//*[@id="availabilityInsideBuyBox_feature_div"]//span', '//*[@id="exports_desktop_outOfStock_buybox_message_feature_div"]//span')
 
 
+def bundle_card(root, asin):
+    """The card of this product in "Frequently bought together" ("This item: ..."), or None.
+
+    The card is for the same ASIN, so its price and its stock text are those of this product. The
+    cards of the other products in the widget have other ASINs.
+    """
+    if not asin:
+        return None
+    cards = root.xpath('//*[@data-price-totals or starts-with(@id, "sims-productBundle")]//*[@data-csa-c-item-id=$item]', item=f"amzn1.asin.{asin}")
+    return cards[0] if cards else None
+
+
 def extract(page):
     if page.document is None:
         return None
@@ -206,6 +223,13 @@ def extract(page):
         # The last candidate: the first price in the buy box, then in the product column.
         shown = find_text(root, *(f'//*[@id="{box}"]//span[{has("a-price")} and not({has("a-text-price")})]{offscreen}'
                                   for box in ("buybox", "desktop_buybox", "apex_desktop", "apex_mobile", "centerCol")))
+    stock = availability(root)
+    if not shown or not stock:
+        # A page without the price block: "Frequently bought together" can have the price and the stock text.
+        card = bundle_card(root, asin)
+        if card is not None:
+            shown = shown or find_text(card, f'.//span[{has("a-price")} and not({has("a-text-price")})]{offscreen}')
+            stock = stock or find_text(card, f'.//span[{has("a-color-attainable")}]', f'.//span[{has("a-color-success")}]')
     rating = first(root, '//*[@id="acrPopover"]')
     reviews = re.sub(r"\D", "", find_text(root, '//*[@id="acrCustomerReviewText"]') or "")
     bullets = [clean(item.text_content()) for item in root.xpath(f'//*[@id="feature-bullets"]//li[not({has("aok-hidden")})]//span[{has("a-list-item")}]')]
@@ -216,7 +240,7 @@ def extract(page):
         "brand": brand(root),
         "price": price(shown, ending) if shown else None,
         "list_price": price(find_text(root, f'//span[{has("basisPrice")}]{offscreen}'), ending),
-        "availability": availability(root),
+        "availability": stock,
         "rating": decimal(rating.get("title"), comma) if rating is not None else None,
         "review_count": int(reviews) if reviews else None,
         "bullets": [bullet for bullet in bullets if bullet],
@@ -231,6 +255,13 @@ def extract(page):
 
 def canonical(data):
     return data.get("url")
+
+
+def incomplete(data):
+    """The warning for a product page without a price and without an availability, else None."""
+    if data.get("price") or data.get("availability"):
+        return None
+    return "the page has no price and no availability: Amazon does not send them to each route"
 
 
 def write(data, bare):

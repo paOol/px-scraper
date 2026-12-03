@@ -1,0 +1,9 @@
+{
+ "requested_url": "https://www.amazon.com/dp/B099F558S1",
+ "url": "https://www.amazon.com/checkpoint/continue?token=v1.EXAMPLE",
+ "status": 200,
+ "content_type": "text/html",
+ "charset": "utf-8",
+ "captured": "2026-12-03",
+ "browser": "chrome"
+}

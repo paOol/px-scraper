@@ -8,8 +8,10 @@ scrape() tries routes in order until one gives a usable page or the deadline pas
 4. The same proxy session, each link-preview agent (only with fallbacks).
 5. Steps 3 and 4 again with a new proxy session, up to PROXY_RETRIES sessions in total.
 
-A route fails when the page is blocked, or when the site extractor finds no data. If no route gives
-a clear success, the answer is the longest page that was not blocked.
+A route fails when the page is blocked, or when the site extractor finds no data. Data that the
+site extractor calls incomplete (an Amazon product without a price) does not end the scrape, because
+a later route can give more. If no route gives a clear success, the answer is the best page that
+was not blocked: the incomplete data with the most fields, else the longest page.
 """
 
 import logging
@@ -105,7 +107,7 @@ class Run:
         self.attempts = 0
         self.route = None  # the last route that was tried
         self.failures = []  # (route, error) of each failed attempt
-        self.best = None  # (page, route): the longest page that was not blocked and was not a clear success
+        self.best = None  # (page, route, data): the best page that was not blocked and was not a clear success
         self.resolved = None  # the target of a share link
         self.dead = set()  # proxy sessions that failed at the proxy
         self.timed_out = False
@@ -179,6 +181,16 @@ def data_of(site, page):
         return None
 
 
+def gap_of(site, data):
+    """The warning of the site extractor for data without its main fields, or None."""
+    return site.incomplete(data) if data is not None and hasattr(site, "incomplete") else None
+
+
+def fields(data):
+    """How many fields of an extractor's data have a value."""
+    return sum(value not in (None, "", [], {}) for value in data.values())
+
+
 def on_route(session, route, limits, url, site, options, run):
     """Try each target of the plan on one route. Returns the response for a clear success, else None."""
     try:
@@ -198,8 +210,9 @@ def on_route(session, route, limits, url, site, options, run):
         data = data_of(site, page) if site else None
         length = len(page.text)
         longest = len(run.best[0].text) if run.best else 0
+        held = run.best[2] if run.best else None
         if site:
-            clear = data is not None
+            clear = data is not None and gap_of(site, data) is None
         elif route.agent:
             # Some sites answer these agents with an empty page.
             clear = length > longest
@@ -209,9 +222,14 @@ def on_route(session, route, limits, url, site, options, run):
                    "bytes": len(page.body), "clear": clear})
         if clear:
             return respond(options, run, limits, page, route, site, data)
-        # A page from a link-preview agent is kept only if it has more text. A browser page is kept also when it is empty.
-        if length > longest or (run.best is None and not route.agent):
-            run.best = (page, route)
+        if data is not None:
+            # Incomplete data is better than a page without data. Between two, the one with more fields is kept.
+            better = held is None or fields(data) > fields(held)
+        else:
+            # A page from a link-preview agent is kept only if it has more text. A browser page is kept also when it is empty.
+            better = held is None and (length > longest or (run.best is None and not route.agent))
+        if better:
+            run.best = (page, route, data)
     return None
 
 
@@ -245,6 +263,9 @@ def respond(options, run, limits, page, route, site, data):
         if hasattr(site, "metadata"):
             metadata.update({name: value for name, value in site.metadata(data).items() if value is not None})
         url = site.canonical(data) or url
+        gap = gap_of(site, data)
+        if gap:
+            warnings.append(gap)
     else:
         if site is not None:
             warnings.append(f"the {site.NAME} extractor found no data on this page: the output is from the generic extractor")
@@ -308,6 +329,9 @@ def run_routes(options, run):
     for route in routes(options):
         if route.proxy in run.dead:
             continue
+        # A link-preview agent gave incomplete data. The other agents get such a page too: only a browser route can give more.
+        if route.agent and run.best and run.best[2] is not None and run.best[1].agent:
+            continue
         if time.monotonic() >= limits.deadline:
             run.timed_out = True
             break
@@ -323,8 +347,8 @@ def run_routes(options, run):
         if out is not None:
             return out
     if run.best:
-        page, route = run.best
-        return respond(options, run, limits, page, route, site, None)
+        page, route, data = run.best
+        return respond(options, run, limits, page, route, site, data)
     raise verdict(run)
 
 

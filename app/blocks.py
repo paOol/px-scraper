@@ -23,6 +23,8 @@ SPARSE_LINKS = 10
 SURE = (
     ("Anubis", b'id="anubis_version"'),
     ("Akamai", b'id="sec-if-cpt-container"'),
+    # Amazon's "continue shopping" page at /checkpoint/continue. It has the menus of the site, so it is not a short page.
+    ("Amazon", b'id="tmms-challenge"'),
 )
 # Markers that a normal page can also contain. They are trusted only when the page has little text.
 LIKELY = (

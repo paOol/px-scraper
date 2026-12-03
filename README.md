@@ -1,30 +1,48 @@
 # Scraper API
 
-One URL in, content out. A caller sends a URL. The service fetches the page, gets past bot checks where it can, and returns the content as Markdown, text, HTML, or JSON.
+One URL in, content out. You send a URL, and the service fetches the page, gets past bot checks where it can, and gives you back Markdown, text, HTML, or JSON.
 
-- No headless browser. The service sends requests with a browser's TLS and HTTP/2 fingerprint (`curl_cffi`).
-- JavaScript bot checks run offline in a sandbox (Deno and happy-dom), with no file, network, or process access.
-- Site extractors give clean JSON for a Reddit thread, an Amazon product, and a Zillow listing.
-- Proxies are optional. The service tries a direct route first, then a proxy.
+- **No headless browser.** Requests go out with a real browser's TLS and HTTP/2 fingerprint, using `curl_cffi`.
+- **Bot checks run in a sandbox.** JavaScript challenges are solved offline in Deno with happy-dom, with no file, network, or process access.
+- **Site extractors** return clean JSON for Reddit threads, Amazon products, and Zillow listings.
+- **Proxies are optional.** The service tries a direct connection first and only then a proxy.
 
 The fetch core, the renderer, and the solver come from [sharp-search](https://github.com/Belluxx/sharp-search) (MIT). See `NOTICE`.
+
+## Status
+
+How the three supported sites are doing as of 2026-12-03. All of this was tested from one US home network with no proxy, so read it as a snapshot rather than a promise.
+
+| Site | State | Notes |
+| --- | --- | --- |
+| Reddit thread | Working. 3 of 3 live runs passed. | The JSON endpoint returned 403 and old.reddit served a login page, so the data came from the www page once the solver had passed its JavaScript check. That page only has the first 25 or so comments. |
+| Zillow listing | Working. 3 of 3 live runs passed. | One direct request. Only tested on a home that isn't for sale. |
+| Amazon product | Partly working. You always get the product, but not always the price. | Amazon blocks the browser route in bursts, and the fallback finds the price on some products but not all of them. |
+
+Amazon in a bit more detail:
+
+- Amazon sometimes answers a browser request with a page that has nothing on it but a "Continue shopping" button. It comes in bursts: in one stretch 6 of 7 requests got that page, and later the same day 10 of 10 went straight through. The service doesn't click the button (see [Limits](#limits-and-non-goals)).
+- When that happens the service falls back to the Slackbot user agent. Amazon sends Slackbot the real product page but strips the price block and puts "To see product details, add this item to your cart" in its place.
+- The price is often still on that page, in the "Frequently bought together" widget, and the extractor reads it from there. Not every product has that widget. Of the two in-stock products tried so far, one had it and one didn't, which is too few to quote a rate.
+- When there's no price and no availability, you get the rest of the product plus a warning, so you can tell a partial answer from a full one and try again later.
+- A residential proxy should close most of the gap, because an incomplete answer is retried on the proxy's browser route. That hasn't been tested against a real provider yet.
 
 ## Run
 
 ```sh
 cp .env.example .env
-# Set API_KEY in .env. To make a key: openssl rand -hex 32
+# Set API_KEY in .env. To generate one: openssl rand -hex 32
 docker compose up -d
 curl localhost:8080/health
 ```
 
-The service refuses to start without `API_KEY`, unless `ALLOW_UNAUTHENTICATED=true`.
+The service won't start without `API_KEY` unless you set `ALLOW_UNAUTHENTICATED=true`.
 
-The port is open only on `127.0.0.1`. To serve other machines, put a TLS reverse proxy (for example Caddy) in front, and keep the API key.
+The port is only bound to `127.0.0.1`. If other machines need to reach it, put a TLS reverse proxy such as Caddy in front and keep the API key.
 
 ## API
 
-Every route except `GET /health` needs the header `Authorization: Bearer <API_KEY>`. Interactive docs are at `/docs` (they also need the key).
+Everything except `GET /health` needs an `Authorization: Bearer <API_KEY>` header. Interactive docs live at `/docs`, and they need the key too.
 
 ### `POST /v1/scrape`
 
@@ -38,21 +56,21 @@ Only `url` is required.
 
 | Option | Values | Default | Meaning |
 | --- | --- | --- | --- |
-| `url` | http or https URL, at most 2048 characters | required | The page to scrape. A URL with user info (`user:pass@`) is rejected. |
-| `formats` | list of `markdown`, `text`, `html`, `clean_html`, `json`, `links`, `images` | `["markdown"]` | The content to return. The response always includes `metadata`. |
-| `only_main_content` | bool | `true` | `markdown`, `text`, and `clean_html` use the `<main>` or `<article>` element when it holds more than half of the text. |
-| `extractor` | `auto`, `generic`, `none`, `reddit`, `amazon`, `zillow` | `auto` | `auto` picks a site extractor by URL, else `generic`. `none` turns off `json` and the site-specific fetch plan. A site extractor that does not match the URL gives `invalid_request`. |
-| `browser` | `safari`, `chrome`, `firefox` | `safari` | The browser that the request impersonates. The User-Agent always matches it. |
-| `proxy` | `auto`, `off`, `on` | from `PROXY_MODE` | See [Proxies](#proxies). `on` with no proxies configured gives `invalid_request`. |
-| `proxy_country` | two-letter country code | `null` | Fills `{country}` in the proxy URL. The service sends it as you write it. |
+| `url` | http or https URL, up to 2048 characters | required | The page to scrape. URLs with user info (`user:pass@`) are rejected. |
+| `formats` | list of `markdown`, `text`, `html`, `clean_html`, `json`, `links`, `images` | `["markdown"]` | What to return. `metadata` is always included. |
+| `only_main_content` | bool | `true` | `markdown`, `text`, and `clean_html` use the `<main>` or `<article>` element when it holds more than half of the page's text. |
+| `extractor` | `auto`, `generic`, `none`, `reddit`, `amazon`, `zillow` | `auto` | `auto` picks a site extractor from the URL and falls back to `generic`. `none` turns off `json` and the site-specific fetch plan. Asking for a site extractor that doesn't match the URL returns `invalid_request`. |
+| `browser` | `safari`, `chrome`, `firefox` | `safari` | Which browser to impersonate. The User-Agent always matches. |
+| `proxy` | `auto`, `off`, `on` | from `PROXY_MODE` | See [Proxies](#proxies). `on` with no proxies configured returns `invalid_request`. |
+| `proxy_country` | two-letter country code | `null` | Fills `{country}` in the proxy URL, exactly as you wrote it. |
 | `fallbacks` | bool | `FALLBACKS` | Try the link-preview user agents (Slackbot, iMessage) when the browser route fails. |
-| `solve_challenges` | bool | `true` | Run JavaScript bot checks in the solver. |
-| `timeout` | seconds, 1 to `MAX_TIMEOUT` | `DEFAULT_TIMEOUT` | The deadline for the whole scrape, with all routes. |
-| `max_bytes` | 1024 to `MAX_BYTES` | `MAX_BYTES` | Stop the body read here and add a warning. |
-| `headers` | object | `{}` | Only `accept-language`, `cookie`, and `referer`. Other headers break the browser fingerprint. A cookie goes only to the host of `url`. |
-| `embedded_data` | bool | `false` | The generic `json` output also includes large embedded data, such as `__NEXT_DATA__`. |
+| `solve_challenges` | bool | `true` | Run JavaScript bot checks through the solver. |
+| `timeout` | seconds, 1 to `MAX_TIMEOUT` | `DEFAULT_TIMEOUT` | Deadline for the whole scrape, across all routes. |
+| `max_bytes` | 1024 to `MAX_BYTES` | `MAX_BYTES` | Stop reading the body here and add a warning. |
+| `headers` | object | `{}` | Only `accept-language`, `cookie`, and `referer`. Anything else would break the browser fingerprint. Cookies are only sent to the host in `url`. |
+| `embedded_data` | bool | `false` | Include large embedded data such as `__NEXT_DATA__` in the generic `json` output. |
 
-Success (HTTP 200). The response has a key only for each requested format:
+A successful response (HTTP 200) only has keys for the formats you asked for:
 
 ```json
 {
@@ -71,13 +89,14 @@ Success (HTTP 200). The response has a key only for each requested format:
 }
 ```
 
-- `route` is the route that gave the page. `agent` is `null` for the browser, or `slackbot` or `imessage`. `proxy` is `null` for a direct route, or `proxy-<n>`: entry `n` of `PROXY_URLS`. `challenge` is `true` when the solver passed a bot check. `attempts` counts every fetch of the scrape.
-- `links` is a list of `{"url", "text"}`. `images` is a list of `{"url", "alt"}`. The URLs are absolute and have no duplicates.
-- `html` is the body of the page that the service fetched. `clean_html` is the main content without scripts, menus, and comments, with only the attributes `href`, `src`, `alt`, `title`, `colspan`, and `rowspan`.
-- When a site extractor reads JSON and not a page (Reddit's JSON endpoint), `html` and `clean_html` are `null`, and `warnings` says so.
-- When a site extractor finds no data on any route, the response is the page from the generic extractor, with a warning.
+- `route` is the route that produced the page. `agent` is `null` for the browser, or `slackbot` or `imessage`. `proxy` is `null` for a direct connection, or `proxy-<n>` for entry `n` of `PROXY_URLS`. `challenge` is `true` if the solver had to pass a bot check. `attempts` counts every fetch made during the scrape.
+- `links` is a list of `{"url", "text"}` and `images` is a list of `{"url", "alt"}`. URLs are absolute and deduplicated.
+- `html` is the body exactly as fetched. `clean_html` is the main content with scripts, menus, and comments removed, keeping only the `href`, `src`, `alt`, `title`, `colspan`, and `rowspan` attributes.
+- If a site extractor read JSON instead of a page (Reddit's JSON endpoint), `html` and `clean_html` are `null` and `warnings` says why.
+- If a site extractor found nothing on any route, you get the page through the generic extractor, with a warning.
+- If a site extractor only ever found incomplete data (an Amazon product with no `price` and no `availability`), you get that data, with a warning.
 
-Error:
+Errors look like this:
 
 ```json
 {
@@ -90,25 +109,25 @@ Error:
 
 | HTTP | `error.code` | When |
 | --- | --- | --- |
-| 400 | `invalid_request` | A bad option or a header name that is not allowed |
+| 400 | `invalid_request` | A bad option, or a header name that isn't allowed |
 | 400 | `invalid_url` | Not http or https, no host, a bad port, user info, or longer than 2048 characters |
 | 401 | `unauthorized` | The API key is missing or wrong |
-| 403 | `forbidden_address` | The target or a redirect resolves to an IP that is not public |
+| 403 | `forbidden_address` | The target or a redirect resolves to an IP that isn't public |
 | 422 | `blocked` | Every route ended in a bot check or a refusal |
-| 422 | `http_error` | The site answered with an HTTP error that is not a block |
-| 422 | `not_text` | The content type is not text, HTML, JSON, XML, or JavaScript |
+| 422 | `http_error` | The site answered with an HTTP error that isn't a block |
+| 422 | `not_text` | The content type isn't text, HTML, JSON, XML, or JavaScript |
 | 422 | `too_many_redirects` | More than `MAX_REDIRECTS` redirects |
-| 422 | `dns_error` | The host does not resolve |
+| 422 | `dns_error` | The host doesn't resolve |
 | 502 | `connection_error` | The connection to the site failed on every route (refused, reset, or a TLS error) |
-| 502 | `proxy_error` | Every proxy attempt failed at the proxy (connection error, HTTP 407) |
+| 502 | `proxy_error` | Every proxy attempt failed at the proxy itself (connection error, HTTP 407) |
 | 503 | `busy` | No free slot within `QUEUE_TIMEOUT`. The response has a `Retry-After` header. |
 | 504 | `timeout` | The deadline passed |
 
-`route` is `null` when the request failed before the first fetch. The codes `not_found`, `method_not_allowed`, and `internal_error` use the same shape.
+`route` is `null` if the request failed before the first fetch. `not_found`, `method_not_allowed`, and `internal_error` use the same shape.
 
 ### `GET /v1/scrape`
 
-A shortcut for curl and browsers. It takes the same options as query parameters, but `format` is one value. `headers` is a JSON object in one parameter. It returns only the content:
+A shortcut for curl and browsers. It takes the same options as query parameters, except that `format` is a single value and `headers` is a JSON object in one parameter. The response body is just the content:
 
 ```sh
 curl -s -H "authorization: Bearer $API_KEY" \
@@ -122,11 +141,11 @@ curl -s -H "authorization: Bearer $API_KEY" \
 | `html`, `clean_html` | `text/html; charset=utf-8` |
 | `json`, `links`, `images` | `application/json` |
 
-The response headers `x-scrape-url`, `x-scrape-route`, and `x-scrape-warnings` hold the other parts of the answer as JSON. Errors use the JSON error response.
+The rest of the answer comes back as JSON in the `x-scrape-url`, `x-scrape-route`, and `x-scrape-warnings` response headers. Errors use the normal JSON error body.
 
 ## Site extractors
 
-With `extractor: auto`, the service picks an extractor by URL. `json` then holds the fields below, and `markdown` and `text` come from the data, not from the page: clean output is better than a page full of menus. Every field is optional and can be `null`.
+With `extractor: auto` the service picks an extractor from the URL. `json` then holds the fields below, and `markdown` and `text` are built from that data rather than from the page, because clean output beats a page full of menus. Every field is optional and can be `null`.
 
 | Extractor | URLs | Fields |
 | --- | --- | --- |
@@ -135,51 +154,51 @@ With `extractor: auto`, the service picks an extractor by URL. `json` then holds
 | `zillow_listing` | `zillow.com/homedetails/<slug>/<zpid>_zpid/` | `zpid`, `url`, `status`, `price`, `currency`, `address`, `latitude`, `longitude`, `bedrooms`, `bathrooms`, `living_area_sqft`, `lot_size`, `lot_size_unit`, `year_built`, `home_type`, `hoa_fee`, `zestimate`, `rent_zestimate`, `days_on_zillow`, `description`, `photos`, `price_history`, `tax_history`, `facts`, `broker` |
 | `generic` | all other pages | `json_ld`, `open_graph`, `twitter`, `meta`, `embedded` |
 
-How each extractor gets its data:
+How each one gets its data:
 
-- **Reddit.** The plan has three URLs, in order: the JSON endpoint (`/comments/<id>.json`), the old.reddit page, and the www page. The www page sends a JavaScript check first, which the solver passes. The www page has only the first comments (about 25). `more_comments` is the number that is not in the answer.
-- **Amazon.** The service fetches `https://<host>/dp/<ASIN>`, which drops tracking parameters. A page without `#productTitle` (a CAPTCHA page, or a page with only a "continue shopping" button) counts as a block.
-- **Zillow.** The data is in `<script id="__NEXT_DATA__">`. The extractor walks the whole tree and takes the object that has the zpid of the URL, so a change of the path does not break it. For a home that is not for sale, `price` is Zillow's estimate.
+- **Reddit.** Three URLs are tried in order: the JSON endpoint (`/comments/<id>.json`), the old.reddit page, and the www page. The www page puts a JavaScript check in front, which the solver passes. It only carries the first comments (about 25), and `more_comments` tells you how many are missing.
+- **Amazon.** The service fetches `https://<host>/dp/<ASIN>`, which drops tracking parameters. A page with no `#productTitle` is treated as a block. That covers CAPTCHA pages and both versions of the "Continue shopping" page. When Amazon strips the price block, as it does for link-preview agents, the extractor reads `price` and `availability` from the card for the same ASIN in "Frequently bought together", if the page has one. A product with neither `price` nor `availability` counts as incomplete (see [How a scrape works](#how-a-scrape-works)).
+- **Zillow.** The data sits in `<script id="__NEXT_DATA__">`. The extractor walks the whole tree looking for the object with the zpid from the URL, so it survives Zillow moving things around. For a home that isn't for sale, `price` is Zillow's estimate.
 
-### Live test results
+### Notes from live testing
 
-`make live` ran 3 times on 2026-12-03, from one home network in the US, with no proxy:
+What Amazon actually sent on 2026-12-03, mostly for `https://www.amazon.com/dp/B099F558S1`:
 
-| Site | Result | Route |
-| --- | --- | --- |
-| Reddit thread | pass in 3 of 3 runs | Direct, Safari, 3 attempts. The JSON endpoint answered HTTP 403. old.reddit sent its login page. The www page gave the thread. |
-| Zillow listing | pass in 3 of 3 runs | Direct, Safari, 1 attempt. |
-| Amazon product | pass in 1 of 3 runs | In the run that passed, Amazon sent the product page to the browser route (direct, Safari, 1 attempt), and the answer had the price and the availability. In the 2 other runs, Amazon sent its "continue shopping" page to the browser route. The Slackbot route then gave the title, rating, bullets, and seller, but no price and no availability, so the pass criteria were not met. |
+- **Browser routes during a block (7 requests):** 1 product page, 5 short "Continue shopping" pages (HTTP 200, 3.8 KB), and 1 redirect to `/checkpoint/continue`, which is the same button wrapped in the full site header (288 KB).
+- **Browser route later that day (10 requests):** 10 product pages.
+- **Slackbot (7 requests, 3 products):** a product page every time. On the in-stock products the price block was always stripped. All 4 pages for the test product had the price in "Frequently bought together", and it matched the browser page. A second product had no such widget, so no price. A third was "Currently unavailable." on both routes.
+- **iMessage (2 requests):** a product page with no price anywhere and no rating. That's why the service skips iMessage once Slackbot has come back incomplete.
 
-These results are for one network on one day. A data-center IP gets more blocks. The test did not run through a proxy, because no proxy was configured. For Amazon, a proxy route gives the browser impersonation a second exit IP when the direct route gets the "continue shopping" page.
+### What hasn't been tested
 
-### Not tested
-
-- Proxy routes with a real provider. The proxy tests use a local CONNECT proxy.
-- The live check of the solver on an Anubis page (`https://lore.kernel.org/lkml/`), and the `make bots` benchmark. The solver passed Reddit's JavaScript check in a live call, and it passes a saved copy of that check in `make test`.
-- The Reddit extractor for the JSON endpoint and for old.reddit against live pages. Their tests use pages that are written by hand from the documented structure.
-- The Zillow extractor on a home that is for sale (with a price history), and on a block page. The live page was a home that is not for sale.
-- Amazon domains other than `amazon.com`. Their price formats have tests, but no live page.
+- Proxy routes against a real provider. The proxy tests run against a local CONNECT proxy.
+- Amazon's Slackbot fallback through the HTTP API during a real block. In the most recent 3 runs of `make live`, Amazon didn't block the browser route, so the fallback never kicked in. It has been run on live pages with the browser route blocked on purpose, and it runs in `make test` against saved pages.
+- The solver on a live Anubis page (`https://lore.kernel.org/lkml/`), and the `make bots` benchmark. The solver did pass Reddit's JavaScript check live, and it passes a saved copy of that check in `make test`.
+- The Reddit extractor against live responses from the JSON endpoint and old.reddit. Those tests use pages written by hand from the documented structure.
+- The Zillow extractor on a home that's for sale (with a price history), and on a block page.
+- Amazon domains other than `amazon.com`. Their price formats are tested, but not against live pages.
 
 ## How a scrape works
 
-A route is a pair: a browser impersonation or one link-preview agent, and a direct connection or one proxy session. The service tries routes in order until one gives a usable page or the deadline passes:
+A route is a pairing of who the service pretends to be (a browser, or a link-preview agent) and how it connects (directly, or through one proxy session). Routes are tried in this order until one returns a usable page or the deadline runs out:
 
-1. Direct, browser impersonation, solver on.
-2. Direct, each link-preview agent (only with `fallbacks`). Some sites send the full HTML to the link previews of Slack and iMessage.
-3. A proxy session, browser impersonation, solver on.
-4. The same proxy session, each link-preview agent.
-5. Steps 3 and 4 again with a new proxy session, up to `PROXY_RETRIES` sessions in total.
+1. Direct, as a browser, with the solver on.
+2. Direct, as each link-preview agent (only when `fallbacks` is on). Some sites serve full HTML to Slack and iMessage link previews.
+3. Through a proxy session, as a browser, with the solver on.
+4. Through the same proxy session, as each link-preview agent.
+5. Steps 3 and 4 again on a fresh proxy session, up to `PROXY_RETRIES` sessions in total.
 
-A route fails when the page is blocked, or when the site extractor finds no data. A response is blocked when:
+A route fails if the page is blocked or the site extractor finds nothing. A response counts as blocked when:
 
 - The status is 202, 401, 403, 405, 429, or 503.
-- The body has the marker of a bot check: Anubis, Akamai, PerimeterX, DataDome, Cloudflare, Amazon, or Reddit. Most markers count only on a page with little text, because a normal page can quote the same words.
-- The page has scripts, less than 1000 characters of text, and fewer than 10 links. This is a soft block: the service tries the next route, but keeps the page.
+- The body carries the signature of a known bot check: Anubis, Akamai, PerimeterX, DataDome, Cloudflare, Amazon, or Reddit. Most signatures only count on pages with very little text, since a normal page can quote the same words.
+- The page has scripts, under 1000 characters of text, and fewer than 10 links. This is a soft block: the service moves on to the next route but holds on to the page.
 
-If no route gives a clear success, the answer is the longest page that was not blocked, with a warning. A small page with a script (for example `https://example.com/`) gets that warning too, after 3 attempts. Use `fallbacks: false` to stop at the first attempt.
+Incomplete data is handled differently. If a site extractor returns data but flags it as incomplete (an Amazon product with no `price` and no `availability`), the service keeps it and carries on to the next routes in case one does better. Once a link-preview agent has come back incomplete, the other link-preview agents are skipped, because only a browser route can do better.
 
-If an HTML page has scripts and no text, it is a JavaScript bot check. The solver runs its scripts offline and reports the first navigation that they start. The service follows that navigation only to the same scheme, host, and port, on the same session. There are at most 2 solver rounds on one route.
+If no route is a clear success, you get the best page that wasn't blocked, with a warning. That's the incomplete data with the most fields filled in, or failing that the longest page. A small page with a script on it (`https://example.com/`, say) also gets that warning, after 3 attempts. Set `fallbacks: false` to stop after the first attempt.
+
+An HTML page with scripts and no text is treated as a JavaScript bot check. The solver runs its scripts offline and reports the first navigation they trigger. The service only follows that navigation if it stays on the same scheme, host, and port, and it does so on the same session. A route gets at most 2 solver rounds.
 
 ## Proxies
 
@@ -189,24 +208,24 @@ PROXY_URLS=http://user-session-{session}:password@gate.provider.example:7000
 PROXY_MODE=auto
 ```
 
-- `PROXY_URLS` is a comma-separated list. Schemes: `http`, `https`, `socks5`, `socks5h`. The service picks entries in round-robin order.
-- `{session}` becomes a new random ID (8 hex characters) for each proxy session. Most residential providers read a session ID from the user name to keep one exit IP.
-- `{country}` becomes the `proxy_country` of the request. An entry with `{country}` is used only for requests that set `proxy_country`.
-- `PROXY_MODE`: `off`, `auto` (direct first, then the proxy), or `always` (only the proxy). The default is `auto` if `PROXY_URLS` is set. The request option `proxy` replaces it for one request.
+- `PROXY_URLS` is a comma-separated list. Supported schemes are `http`, `https`, `socks5`, and `socks5h`. Entries are used round-robin.
+- `{session}` is replaced with a fresh random ID (8 hex characters) for each proxy session. Most residential providers read a session ID out of the username to keep you on one exit IP.
+- `{country}` is replaced with the request's `proxy_country`. Entries containing `{country}` are only used for requests that set it.
+- `PROXY_MODE` is `off`, `auto` (direct first, then proxy), or `always` (proxy only). It defaults to `auto` when `PROXY_URLS` is set. The `proxy` request option overrides it for a single request.
 
-Rules that the service keeps:
+A few rules the service sticks to:
 
-- A request cannot give a proxy URL. curl connects to a proxy without the public-IP rule, so a proxy URL from a request would let a caller reach internal addresses.
-- One route keeps one exit IP: redirects, the solver's next request, and cookies stay on one proxy session. Bot-check cookies belong to the IP that passed the check.
-- Only tunnel proxies. For every target, curl uses `CONNECT`, so the TLS handshake goes from end to end and the site sees the browser's fingerprint. "Unblocker" products that end TLS themselves are out of scope. The service never turns off certificate checks.
-- The target must resolve to a public IP also on a proxy route. There the check is only a first filter, because the proxy resolves the host again.
-- Logs and responses show `proxy-<n>`, never the proxy URL.
-- A failure at the proxy (connection error, HTTP 407, a closed tunnel) is not a site block. The service tries the next session. If all sessions fail this way, the answer is `proxy_error`.
+- Requests can't supply their own proxy URL. curl connects to proxies without the public-IP check, so a caller-supplied proxy would be a way into internal addresses.
+- One route, one exit IP. Redirects, the solver's follow-up request, and cookies all stay on the same proxy session, because bot-check cookies are tied to the IP that earned them.
+- Tunnel proxies only. curl uses `CONNECT` for every target, so the TLS handshake is end to end and the site sees the browser fingerprint. "Unblocker" products that terminate TLS themselves are out of scope, and certificate checks are never turned off.
+- The target still has to resolve to a public IP on a proxy route. That's only a first filter there, since the proxy resolves the host again.
+- Logs and responses only ever show `proxy-<n>`, never the proxy URL.
+- A failure at the proxy itself (connection error, HTTP 407, a closed tunnel) isn't treated as a site block. The service moves to the next session, and if they all fail that way the answer is `proxy_error`.
 
-Facts about proxies:
+Worth knowing:
 
-- Sites judge the IP address. A home network scores better than a cloud server. Data-center IPs score worst. Zillow (PerimeterX) and Amazon often block them. Residential proxies are the usual fix, and providers charge for each GB.
-- On Amazon, prices and availability depend on the region of the exit IP.
+- Sites judge you by IP. A home connection scores better than a cloud server, and data-center IPs score worst. Zillow (PerimeterX) and Amazon block them often. Residential proxies are the usual fix, and providers bill per GB.
+- On Amazon, price and availability depend on the region of the exit IP.
 
 ## Configuration
 
@@ -214,8 +233,8 @@ Facts about proxies:
 | --- | --- | --- |
 | `API_KEY` | none | Required, unless `ALLOW_UNAUTHENTICATED=true` |
 | `ALLOW_UNAUTHENTICATED` | `false` | For local use only |
-| `MAX_CONCURRENCY` | `4` | Scrapes at the same time |
-| `QUEUE_TIMEOUT` | `10` | Seconds to wait for a free slot before `busy` |
+| `MAX_CONCURRENCY` | `4` | Scrapes running at once |
+| `QUEUE_TIMEOUT` | `10` | Seconds to wait for a free slot before answering `busy` |
 | `DEFAULT_TIMEOUT` | `30` | Seconds |
 | `MAX_TIMEOUT` | `90` | Seconds |
 | `MAX_BYTES` | `10485760` | Body limit in bytes |
@@ -225,38 +244,38 @@ Facts about proxies:
 | `CHALLENGE_KB` | `786432` | Solver memory limit (`ulimit -d`) |
 | `PROXY_URLS` | empty | See [Proxies](#proxies) |
 | `PROXY_MODE` | `auto` if `PROXY_URLS` is set, else `off` | See [Proxies](#proxies) |
-| `PROXY_RETRIES` | `2` | Proxy sessions for one scrape |
-| `LOG_LEVEL` | `info` | `debug` also writes one line for each attempt |
+| `PROXY_RETRIES` | `2` | Proxy sessions per scrape |
+| `LOG_LEVEL` | `info` | `debug` also writes one line per attempt |
 
 ### Memory
 
 Measured in the image on 2026-12-03:
 
-- The service at rest: about 60 MB.
-- One scrape of a 1.2 MB page with every format: about 15 MB more.
-- One solver run on Reddit's JavaScript check: 86 MB. `CHALLENGE_KB` limits a solver run to 768 MB of data.
+- Idle: about 60 MB.
+- One scrape of a 1.2 MB page with every format: about 15 MB on top.
+- One solver run on Reddit's JavaScript check: 86 MB. `CHALLENGE_KB` caps a solver run at 768 MB of data.
 
-The product pages in the live test were 0.4 MB (Zillow) to 1.7 MB (Amazon), so the 10 MB default of `MAX_BYTES` leaves room. With `MAX_CONCURRENCY=4`, the `mem_limit` of 1 GB in `compose.yaml` is sufficient for these pages. If you increase `MAX_CONCURRENCY`, or if you scrape pages near 10 MB, measure again and increase `mem_limit`. For more load, run more containers: the service runs one worker process.
+The pages in the live test ranged from 0.4 MB (Zillow) to 1.7 MB (Amazon), so the 10 MB default for `MAX_BYTES` leaves plenty of headroom. With `MAX_CONCURRENCY=4`, the 1 GB `mem_limit` in `compose.yaml` is enough for pages like these. If you raise `MAX_CONCURRENCY` or scrape pages close to 10 MB, measure again and raise `mem_limit`. To handle more load, run more containers, since each one is a single worker process.
 
 ## Logs
 
-The service writes one JSON line for each scrape to stdout:
+One JSON line per scrape goes to stdout:
 
 ```json
 {"time": "2026-12-03T03:18:32.687Z", "level": "info", "event": "scrape", "request_id": "2220b8f41e2d4c91", "host": "www.zillow.com", "path": "/homedetails/...", "status": 200, "error": null, "route": {"browser": "safari", "agent": null, "proxy": null, "challenge": false, "attempts": 1}, "attempts": 1, "elapsed_ms": 524, "bytes": 400566, "warnings": []}
 ```
 
-The line has the host and the path without the query string, because a query string can hold tokens. The log never has page content, cookies, API keys, or proxy URLs. Each response has the same `request_id` in the `x-request-id` header.
+The line has the host and path but not the query string, since query strings can carry tokens. Page content, cookies, API keys, and proxy URLs never make it into the log. Every response carries the same `request_id` in its `x-request-id` header.
 
 ## Security
 
-- API key on every route except `/health`, compared in constant time. No CORS headers, so a web page in a browser cannot call the service.
-- Only public IPs are reached. The service resolves the host of each request and each redirect, and rejects an IP that is not global (private ranges, loopback, link-local, cloud metadata addresses, and their IPv4-mapped and NAT64 forms).
-- On a direct route, curl is pinned to the checked IP (`CURLOPT_RESOLVE`), so it never does its own DNS lookup. This stops DNS rebinding. The service also compares the address that curl reached with the checked IP.
-- The URL goes to curl in one fixed form, so that two URL parsers cannot read two different hosts from it.
-- The scripts of a bot check run only in the solver: a Deno binary with no permissions except two environment variables, a time limit, and a memory limit. The service follows a navigation only to the same origin.
-- Header allowlist. URLs with user info are rejected.
-- Container: non-root user, read-only file system, `/tmp` on tmpfs, no capabilities, `no-new-privileges`, memory limit.
+- An API key on every route except `/health`, compared in constant time. No CORS headers, so a page in someone's browser can't call the service.
+- Only public IPs are reachable. The host is resolved for every request and every redirect, and anything that isn't a global address is rejected: private ranges, loopback, link-local, cloud metadata addresses, and their IPv4-mapped and NAT64 forms.
+- On a direct route curl is pinned to the IP that was checked (`CURLOPT_RESOLVE`), so it never does its own DNS lookup. That shuts out DNS rebinding. The service also compares the address curl actually reached against the checked one.
+- The URL is handed to curl in one fixed form, so two URL parsers can't disagree about the host.
+- Bot-check scripts only ever run in the solver: a Deno binary with no permissions beyond two environment variables, plus a time limit and a memory limit. Navigations are only followed to the same origin.
+- Request headers go through an allowlist, and URLs with user info are rejected.
+- The container runs as a non-root user on a read-only file system, with `/tmp` on tmpfs, no capabilities, `no-new-privileges`, and a memory limit.
 
 ## Tests
 
@@ -266,7 +285,7 @@ make live    # live acceptance test on the three targets
 make bots    # benchmark on 64 pages behind bot detection
 ```
 
-- `make test` builds the `test` stage of the `Dockerfile` and runs 116 tests with `--network none`. They use a local stand-in website and a local CONNECT proxy (`tests/site.py`).
+- `make test` builds the `test` stage of the `Dockerfile` and runs 120 tests with `--network none`. They run against a local stand-in website and a local CONNECT proxy (`tests/site.py`).
 - `make live` needs a running container and three pages that exist today:
 
   ```sh
@@ -275,21 +294,21 @@ make bots    # benchmark on 64 pages behind bot detection
   LIVE_AMAZON_URL=https://www.amazon.com/dp/<ASIN> make live
   ```
 
-  It runs once with `proxy=off` and once with `proxy=on`, and prints the route of each pass.
-- `make bots` scrapes the 64 pages of the sharp-search benchmark through the service and prints a score. sharp-search scored 42/64 on its author's network. Scores change with the network and the day. This benchmark was not run for this README.
-- `python -m tests.capture <url> <name>` saves a live page in `tests/fixtures/` for `tests/test_extract.py`. Do not commit a page from a logged-in session. Check a saved page for data about your network: the Amazon fixture had a delivery location, which is now a placeholder.
+  It runs once with `proxy=off` and once with `proxy=on`, and prints the route behind each pass.
+- `make bots` scrapes the 64 pages of the sharp-search benchmark through the service and prints a score. sharp-search scored 42/64 on its author's network. Scores move with the network and the day. It hasn't been run for this README.
+- `python -m tests.capture <url> <name> [route]` saves a live page into `tests/fixtures/` for `tests/test_extract.py`. The route is `safari` (the default), `chrome`, `firefox`, `slackbot`, or `imessage`. Don't commit a page from a logged-in session, and check anything you save for details about your own network. Amazon pages carry your delivery city and ZIP code in several places, and the `/checkpoint/continue` page has a token. The Amazon fixtures in this repo have placeholders instead.
 
-`tests/test_extract.py` says which of its pages are live pages and which are written by hand. There is no live page for Reddit's JSON answer and for old.reddit: on the day of the test, the first answered HTTP 403 and the second sent its login page.
+`tests/test_extract.py` says which of its pages are live captures and which were written by hand. There's no live capture of Reddit's JSON answer or of old.reddit: on the day of testing the first returned 403 and the second served a login page.
 
 ## Limits and non-goals
 
-- **No page rendering.** The solver runs scripts only to get past bot checks. If a site builds its content in the browser with later API calls, the service gets little text. The site extractors avoid this with embedded JSON and JSON endpoints.
-- **No interaction.** No screenshots, clicks, logins, or CAPTCHA solutions (for example PerimeterX "Press & Hold", image CAPTCHAs, or Amazon's "continue shopping" button).
-- **No search, no crawls, no job queue.** Ideas for later: `POST /v1/batch`, a cache with a `max_age` option, and webhooks.
-- **No guarantee.** Results depend on the IP address and change over time. Site markup changes often: when an extractor returns `null` for a field that the page shows, capture the page and update the extractor.
-- **Reddit.** Reddit limits requests without a login. The service never retries in a loop. For heavy use, Reddit's OAuth API is the stable path, and it is out of scope.
-- **Amazon.** Amazon sometimes answers the browser route with a page that has only a "continue shopping" button. The service does not click it. The link-preview route can then give the product without the price. Also, Amazon does not send the lower part of a product page (the full description and the "Product information" table) to a client without JavaScript. `details` then comes from the overview table near the title, and `description` is `null`.
-- **Responsible use.** The caller is responsible for the terms of service and robots rules of each site, and for the request rate.
+- **No page rendering.** The solver runs scripts only to get past bot checks. If a site builds its content in the browser from later API calls, the service won't see much text. The site extractors get around this with embedded JSON and JSON endpoints.
+- **No interaction.** No screenshots, clicks, logins, or CAPTCHA solving. That rules out PerimeterX "Press & Hold", image CAPTCHAs, and Amazon's "Continue shopping" button.
+- **No search, crawling, or job queue.** Ideas for later: `POST /v1/batch`, a cache with a `max_age` option, and webhooks.
+- **No guarantees.** Results depend on your IP and change over time. Site markup changes often. When an extractor returns `null` for a field you can see on the page, capture the page and update the extractor.
+- **Reddit.** Reddit rate-limits requests that aren't logged in, and the service never retries in a loop. For heavy use Reddit's OAuth API is the stable route, and it's out of scope here.
+- **Amazon.** See [Status](#status) for the "Continue shopping" block and the price gap. Separately, Amazon doesn't send the lower part of a product page (the full description and the "Product information" table) to clients without JavaScript, so `details` comes from the overview table near the title and `description` is `null`.
+- **Responsible use.** You're responsible for each site's terms of service and robots rules, and for how fast you send requests.
 
 ## License
 

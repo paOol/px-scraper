@@ -6,8 +6,13 @@ The pages in tests/fixtures/ are live pages, saved on 2026-12-03 (see each .json
 - reddit_check: the JavaScript check that www.reddit.com sent first
 - reddit_block: Reddit's block page, with HTTP 403
 - zillow_listing: a listing page
-- amazon_product: a product page. The delivery location in it is replaced with "Example City".
+- amazon_product: a product page, from the Safari route
 - amazon_block: Amazon's "continue shopping" page, which it sent to the browser route on another request
+- amazon_checkpoint: Amazon's second "continue shopping" page, at /checkpoint/continue, which it sent to
+  the Chrome route after a redirect. Its token is replaced with a placeholder.
+- amazon_withheld: the product page that Amazon sent to the Slackbot route. It has no price block.
+
+In each Amazon page, the delivery city is replaced with "Example City" and the ZIP code with 00000.
 
 The other pages in this file are NOT live pages. They are written by hand from the documented
 structure of each site: Reddit's JSON answer, an old.reddit page, an Amazon product page with the
@@ -327,6 +332,58 @@ class Amazon(unittest.TestCase):
         with self.assertRaisesRegex(errors.Blocked, r"blocked by a bot check \(Amazon\)"):
             blocks.check_body(page.status, page.body)
         self.assertIsNone(blocks.marker(PRODUCT.encode() + b"<p>" + b"Product text. " * 100 + b"api-services-support@amazon.com</p>"), "a long page can contain the marker")
+
+    def test_live_checkpoint_page(self):
+        page = load("amazon_checkpoint")
+        self.assertEqual((page.status, blocks.short(page.body), blocks.marker(page.body)), (200, False, "Amazon"), "the page has the menus of the site, so it is not a short page")
+        self.assertIn("To continue, please click the “Continue shopping” button below.", page.document.markdown(False))
+        self.assertIsNone(amazon.extract(page), "a page without #productTitle has no data")
+        with self.assertRaisesRegex(errors.Blocked, r"blocked by a bot check \(Amazon\)"):
+            blocks.check_body(page.status, page.body)
+
+    def test_live_page_without_the_price_block(self):
+        page = load("amazon_withheld")
+        self.assertIn("To see product details, add this item to your cart.", page.document.markdown(False))
+        self.assertFalse(page.document.root.xpath('//*[@id="availability"]'), "the page has no availability block")
+        data = amazon.extract(page)
+        self.assertEqual({name: data[name] for name in ("asin", "title", "brand", "price", "list_price", "availability", "rating", "review_count", "seller")}, {
+            "asin": "B099F558S1", "title": "Anker 20W Nano Pro USB C Charger Block, Compact Fast Charger with PiQ 3.0", "brand": "Anker",
+            "price": {"amount": 12.99, "currency": "USD", "display": "$12.99"}, "list_price": None, "availability": "In Stock", "rating": 4.8, "review_count": 25357,
+            "seller": "AnkerDirect"}, "the price and the stock text come from the card of this product in Frequently bought together")
+        self.assertEqual((len(data["bullets"]), len(data["images"]), len(data["details"])), (5, 6, 10))
+        self.assertIsNone(amazon.incomplete(data))
+        self.assertIsNone(blocks.marker(page.body), "a normal page has no block marker")
+        # The same page without the widget, as a product that has no "Frequently bought together" gives it.
+        for widget in page.document.root.xpath('//*[starts-with(@id, "sims-productBundle")]'):
+            widget.drop_tree()
+        data = amazon.extract(page)
+        self.assertEqual((data["title"][:9], data["price"], data["availability"]), ("Anker 20W", None, None))
+        self.assertEqual(amazon.incomplete(data), "the page has no price and no availability: Amazon does not send them to each route")
+
+    def test_price_from_frequently_bought_together(self):
+        base = '<span id="productTitle">Product</span><div id="priceNotAvailable_feature_div"><span>To see product details, add this item to your cart.</span></div>'
+        other = ('<div data-csa-c-item-id="amzn1.asin.B0EXAMPLE2" data-csa-c-pos="2"><span class="a-price"><span class="a-offscreen">$9.99</span></span>'
+                 '<span class="a-color-attainable">Only 2 left in stock</span></div>')
+        this = ('<div data-csa-c-item-id="amzn1.asin.B0EXAMPLE1" data-csa-c-pos="1"><span>This item:</span><span class="a-price a-text-price"><span class="a-offscreen">$15.00</span></span>'
+                '<span class="a-price"><span class="a-offscreen">$12.99</span></span><span class="a-color-attainable"> In Stock </span></div>')
+        widget = f"""<div id="sims-productBundle_feature_div_0"><div data-price-totals='{{"1":"$12.99","2":"$9.99"}}'>{other}{this}</div></div>"""
+        url = "https://www.amazon.com/dp/B0EXAMPLE1"
+        data = amazon.extract(html_page(base + widget, url))
+        self.assertEqual((data["price"], data["availability"]), ({"amount": 12.99, "currency": "USD", "display": "$12.99"}, "In Stock"), "the card with the ASIN of the page")
+        self.assertIsNone(amazon.incomplete(data))
+        # The price block and the availability block of the page come first.
+        blocks_of_page = '<div id="corePrice_feature_div"><span class="a-price"><span class="a-offscreen">$11.49</span></span></div><div id="availability"><span>Only 5 left in stock</span></div>'
+        data = amazon.extract(html_page(base + blocks_of_page + widget, url))
+        self.assertEqual((data["price"]["display"], data["availability"]), ("$11.49", "Only 5 left in stock"))
+        # A card of this product that is not in the widget, and a widget without a card of this product, give nothing.
+        for markup in (this, f'<div id="sims-productBundle_feature_div_0">{other}</div>'):
+            with self.subTest(markup[:60]):
+                data = amazon.extract(html_page(base + markup, url))
+                self.assertEqual((data["price"], data["availability"]), (None, None))
+                self.assertIn("no price and no availability", amazon.incomplete(data))
+        # One of the two fields is sufficient.
+        self.assertIsNone(amazon.incomplete({"price": None, "availability": "Currently unavailable."}))
+        self.assertIsNone(amazon.incomplete({"price": {"amount": 1.0, "currency": "USD", "display": "$1.00"}, "availability": None}))
 
     def test_other_pages_without_a_product(self):
         captcha = '<html><body><form action="/errors/validateCaptcha"><h4>Enter the characters you see below</h4><input name="field-keywords"></form><script></script></body></html>'
