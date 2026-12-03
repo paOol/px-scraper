@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 
 from app import errors, fetch, main, render
 from app.config import ConfigError, Settings, settings
+from app.extract import reddit
 
 KEY = {"authorization": "Bearer test-key"}
 URL = "https://site.test/dir/page?token=secret-token"
@@ -28,6 +29,14 @@ WITHHELD = b'<html><body><span id="productTitle">A product</span><a id="bylineIn
 BARE = b'<html><body><span id="productTitle">A product</span></body></html>'
 PRICED = b'<html><body><span id="productTitle">A product</span><span id="price_inside_buybox">$7.50</span></body></html>'
 GAP = "the page has no price and no availability: Amazon does not send them to each route"
+# A www page of Reddit with one comment and one "more replies" element, and the answer to the request of that element.
+THREAD_URL = "https://www.reddit.com/r/test/comments/abc123/a_thread/"
+MORE = "https://www.reddit.com/svc/shreddit/more-comments/test/t3_abc123?startingDepth=1"
+WWW = (b'<html><body><shreddit-post id="t3_abc123" subreddit-name="test" post-title="A thread" author="poster" comment-count="3" score="10" '
+       b'permalink="/r/test/comments/abc123/a_thread/"></shreddit-post><shreddit-comment author="reader" thingid="t1_c1" depth="0" score="2">'
+       b'<div slot="comment"><p>A comment</p></div><faceplate-partial src="/svc/shreddit/more-comments/test/t3_abc123?startingDepth=1" method="post" slot="children">'
+       b'<input type="hidden" name="cursor" value="cursor 1"></faceplate-partial></shreddit-comment></body></html>')
+REPLY = b'<div><shreddit-comment author="writer" thingid="t1_c2" depth="1" parentid="t1_c1" score="1"><div slot="comment"><p>A reply</p></div></shreddit-comment></div>'
 
 
 def html_page(body=HTML, url=URL, **more):
@@ -112,6 +121,8 @@ class Api(unittest.TestCase):
             ({"url": URL, "headers": {"user-agent": "x"}}, "header 'user-agent' is not allowed"), ({"url": URL, "headers": {"cookie": "a=1\r\nx: y"}}, "cookie"),
             ({"url": URL, "headers": ["cookie"]}, "headers"), ({"url": URL, "extractor": "reddit"}, "the reddit extractor does not match this URL"),
             ({"url": URL, "only_main_content": "maybe"}, "only_main_content"),
+            ({"url": URL, "max_comment_requests": -1}, "max_comment_requests must be from 0 to 100"), ({"url": URL, "max_comment_requests": 101}, "max_comment_requests must be from 0 to 100"),
+            ({"url": URL, "max_comment_requests": "many"}, "max_comment_requests"), ({"url": URL, "max_comment_requests": 1.5}, "max_comment_requests"),
         ]:
             with self.subTest(body):
                 self.assertIn(part, self.assert_error(self.post(**body), 400, "invalid_request")["error"]["message"])
@@ -174,7 +185,7 @@ class Api(unittest.TestCase):
         self.fetched(html_page(truncated=True))
         response = self.client.get("/v1/scrape", params={"url": URL, "format": "text", "only_main_content": "false", "extractor": "generic", "browser": "chrome",
                                                            "proxy": "off", "fallbacks": "false", "solve_challenges": "false", "timeout": "5", "max_bytes": "2048",
-                                                           "headers": '{"accept-language": "it"}', "embedded_data": "true"}, headers=KEY)
+                                                           "headers": '{"accept-language": "it"}', "embedded_data": "true", "max_comment_requests": "3"}, headers=KEY)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(json.loads(response.headers["x-scrape-warnings"]), ["truncated at 2048 bytes"])
         session, route, limits, target = fetch.fetch_in.call_args.args
@@ -247,6 +258,60 @@ class Api(unittest.TestCase):
         self.assertEqual((body["metadata"]["site_name"], body["metadata"]["canonical"], body["metadata"]["published_time"]), ("Reddit", thread, "2026-01-01T00:00:00Z"))
         self.assertEqual(fetch.fetch_in.call_args.args[3], "https://www.reddit.com/comments/abc123.json?raw_json=1&limit=500")
 
+    def test_max_comment_requests(self):
+        self.patch(reddit, "PAUSE", 0)
+        self.fetched(html_page(WWW, url=THREAD_URL))
+        follow = mock.Mock(return_value=fetch.Page(MORE, 200, "text/vnd.reddit.partial+html", "utf-8", REPLY, document=render.Document(REPLY, MORE, "utf-8")))
+        self.patch(fetch, "follow", follow)
+        # The default is 0: the thread page is the only request.
+        body = self.post(url=THREAD_URL, formats=["json"]).json()
+        self.assertEqual((body["json"]["data"]["comments"][0]["replies"], body["json"]["data"]["more_comments"], body["route"]["attempts"], follow.call_count), ([], 2, 1, 0))
+        # The request for more comments goes out on the session of the page, with the cursor of the page and the cookie of the session.
+        with self.assertLogs("scraper", level="INFO") as logs:
+            body = self.post(url=THREAD_URL, formats=["json", "markdown"], max_comment_requests=5, headers={"cookie": "csrf_token=token-1"}).json()
+        session, route, limits, method, address, data, headers = follow.call_args.args
+        self.assertIs(session, fetch.fetch_in.call_args.args[0])
+        self.assertEqual((route.agent, method, address, data, headers), (None, "POST", MORE, "cursor=cursor+1&csrf_token=token-1", reddit.PARTIAL))
+        self.assertEqual((follow.call_count, body["warnings"]), (1, []))
+        self.assertEqual(body["route"], {"browser": "safari", "agent": None, "proxy": None, "challenge": False, "attempts": 2})
+        self.assertEqual(logs.records[0].msg["attempts"], 2, "the log counts the request for more comments")
+        reply = body["json"]["data"]["comments"][0]["replies"][0]
+        self.assertEqual((reply["id"], reply["author"], reply["body"], reply["depth"], body["json"]["data"]["more_comments"]), ("c2", "writer", "A reply", 1, 1))
+        self.assertTrue(body["markdown"].endswith("- **reader** (2): A comment\n  - **writer** (1): A reply\n\n1 more comments are not shown."))
+        response = self.client.get("/v1/scrape", params={"url": THREAD_URL, "format": "json", "max_comment_requests": "1"}, headers=KEY)
+        self.assertEqual((response.json()["data"]["comments"][0]["replies"][0]["body"], follow.call_count), ("A reply", 2))
+        self.assertNotIn("x-scrape-warnings", response.headers)
+        # A request that fails gives the thread page with a warning.
+        follow.side_effect = errors.Blocked("could not load the page: HTTP 429", 429)
+        body = self.post(url=THREAD_URL, formats=["json"], max_comment_requests=5).json()
+        self.assertEqual((body["ok"], body["json"]["data"]["comments"][0]["replies"], body["route"]["attempts"]), (True, [], 2))
+        self.assertEqual(body["warnings"], ["comment request 1 failed, and no more were sent: could not load the page: HTTP 429"])
+        # So does a failure in the extractor. Its message is not sent: it can hold page content.
+        self.patch(reddit, "expand", mock.Mock(side_effect=RuntimeError("text from the page")))
+        with self.assertLogs("scraper", level="WARNING"):
+            response = self.post(url=THREAD_URL, formats=["json"], max_comment_requests=5)
+        self.assertEqual(response.json()["warnings"], ["the reddit_thread extractor failed while it loaded more data: the output has the data from before the failure"])
+        self.assertNotIn("text from the page", response.text)
+
+    def test_max_comment_requests_is_only_for_reddit_threads(self):
+        follow = mock.Mock()
+        self.patch(fetch, "follow", follow)
+        self.fetched(html_page())
+        self.assertEqual((self.post(url=URL, max_comment_requests=5).json()["warnings"], follow.call_count), ([], 0))
+        # extractor=generic gives the thread page as a page, with no site data to add comments to.
+        self.fetched(html_page(WWW, url=THREAD_URL))
+        self.assertEqual((self.post(url=THREAD_URL, extractor="generic", max_comment_requests=5).status_code, follow.call_count), (200, 0))
+        # The JSON answer of Reddit has no "more replies" element. Here it leaves out 8 comments.
+        thread = json.loads(THREAD)
+        thread[1]["data"]["children"].append({"kind": "more", "data": {"count": 8, "children": []}})
+        self.fetched(fetch.Page("https://www.reddit.com/comments/abc123.json?raw_json=1&limit=500", 200, "application/json", "utf-8", json.dumps(thread).encode()))
+        body = self.post(url=THREAD_URL, formats=["json"], max_comment_requests=5).json()
+        self.assertEqual((body["warnings"], body["json"]["data"]["more_comments"], follow.call_count), ([reddit.NO_EFFECT], 8, 0))
+        # The server can turn the option off.
+        self.patch(settings, "max_comment_requests", 0)
+        self.assertIn("max_comment_requests must be from 0 to 0", self.assert_error(self.post(url=THREAD_URL, max_comment_requests=1), 400, "invalid_request")["error"]["message"])
+        self.assertEqual(self.post(url=THREAD_URL, max_comment_requests=0).status_code, 200)
+
     def test_site_extractor_without_data_falls_back_to_the_page(self):
         self.fetched(html_page(url="https://www.amazon.com/dp/B000000000"))
         body = self.post(url="https://www.amazon.com/Some-Product/dp/B000000000?ref=x", formats=["json", "markdown"]).json()
@@ -310,6 +375,7 @@ class Configuration(unittest.TestCase):
         self.assertEqual((found.api_key, found.allow_unauthenticated, found.max_concurrency, found.queue_timeout, found.default_timeout, found.max_timeout),
                          ("", False, 4, 10, 30, 90))
         self.assertEqual((found.max_bytes, found.max_redirects, found.fallbacks, found.challenge_seconds, found.challenge_kb), (10485760, 5, True, 10, 786432))
+        self.assertEqual((found.max_comment_requests, Settings.from_env({"MAX_COMMENT_REQUESTS": "0"}).max_comment_requests), (100, 0))
         self.assertEqual((found.proxy_urls, found.proxy_mode, found.proxy_retries, found.log_level), ([], "off", 2, "info"))
 
     def test_values(self):
@@ -320,7 +386,7 @@ class Configuration(unittest.TestCase):
 
     def test_values_that_the_service_cannot_use(self):
         for env in [{"MAX_CONCURRENCY": "many"}, {"MAX_CONCURRENCY": "0"}, {"FALLBACKS": "maybe"}, {"PROXY_MODE": "sometimes"}, {"PROXY_MODE": "always"},
-                    {"LOG_LEVEL": "loud"}, {"MAX_BYTES": "10"}, {"DEFAULT_TIMEOUT": "100", "MAX_TIMEOUT": "90"}]:
+                    {"LOG_LEVEL": "loud"}, {"MAX_BYTES": "10"}, {"DEFAULT_TIMEOUT": "100", "MAX_TIMEOUT": "90"}, {"MAX_COMMENT_REQUESTS": "-1"}]:
             with self.subTest(env), self.assertRaises(ConfigError):
                 Settings.from_env(env)
 

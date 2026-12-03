@@ -2,13 +2,20 @@
 
 The data comes from Reddit's JSON endpoint. If that is blocked, it comes from the old.reddit page,
 which is plain server-side HTML, and then from the normal www page.
+
+The www page has only the first comments. expand() loads more of them, with the requests that the
+page itself sends when a reader opens "more replies".
 """
 
 import json
 import re
+import time
+from collections import deque
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
+from ..errors import ScrapeError
+from ..render import join
 from .dom import clean, first, has, markdown_of, number, plain
 from .dom import text as find_text
 
@@ -19,6 +26,15 @@ SHORT_HOST = "redd.it"
 THREAD = re.compile(r"^/(?:(?:r|u|user)/[^/]+/)?comments/([a-z0-9]+)(?:/|$)", re.IGNORECASE)
 SHARE = re.compile(r"^/(?:r|u|user)/[^/]+/s/[A-Za-z0-9]+/?$")
 SHORT = re.compile(r"^/([a-z0-9]+)/?$", re.IGNORECASE)
+# The www page loads the comments that it leaves out from this path: a POST with the `cursor` of a "more replies" element.
+MORE = "/svc/shreddit/more-comments/"
+# The page of one comment. A "more replies" link leads there when the replies are too deep for MORE.
+BRANCH = re.compile(r"^/(?:r|u|user)/[^/]+/comments/([a-z0-9]+)/comment/[a-z0-9]+/?$", re.IGNORECASE)
+# The headers that the www page sends with a POST to MORE.
+PARTIAL = {"content-type": "application/x-www-form-urlencoded", "accept": "text/vnd.reddit.partial+html, text/html;q=0.9"}
+# Seconds between two requests for more comments.
+PAUSE = 0.25
+NO_EFFECT = "max_comment_requests had no effect: only the www page of Reddit can load more comments, and this thread came from another source"
 
 
 def thread_id(url):
@@ -216,18 +232,7 @@ def from_new(document, base):
     top, open_at, shown_count = [], {}, 0
     for node in document.elements("shreddit-comment"):
         depth = number(node.get("depth"), int) or 0
-        # The body of a reply is also inside the element of its parent.
-        own = [found for found in node.xpath('.//div[@slot="comment"]') if next(found.iterancestors("shreddit-comment"), None) is node]
-        made = first(node, ".//time[@datetime]")
-        comment = {
-            "id": (node.get("thingid") or "").removeprefix("t1_") or None,
-            "author": node.get("author"),
-            "body": markdown_of(own[0], base) if own else "",
-            "score": number(node.get("score"), int),
-            "created_utc": timestamp(node.get("created") or (made.get("datetime") if made is not None else "")),
-            "depth": depth,
-            "replies": [],
-        }
+        comment = www_comment(node, base, depth)
         shown_count += 1
         open_at[depth] = comment
         (open_at[depth - 1]["replies"] if depth and depth - 1 in open_at else top).append(comment)
@@ -251,6 +256,119 @@ def from_new(document, base):
         "comments": top,
         "more_comments": max(0, total - shown_count) if total is not None else 0,
     }
+
+
+def comment_id(node):
+    return (node.get("thingid") or "").removeprefix("t1_") or None
+
+
+def www_comment(node, base, depth):
+    # The body of a reply is also inside the element of its parent.
+    own = [found for found in node.xpath('.//div[@slot="comment"]') if next(found.iterancestors("shreddit-comment"), None) is node]
+    made = first(node, ".//time[@datetime]")
+    return {
+        "id": comment_id(node),
+        "author": node.get("author"),
+        "body": markdown_of(own[0], base) if own else "",
+        "score": number(node.get("score"), int),
+        "created_utc": timestamp(node.get("created") or (made.get("datetime") if made is not None else "")),
+        "depth": depth,
+        "replies": [],
+    }
+
+
+# MARK: more comments of the www page
+
+
+def requests_in(document, base, thread):
+    """The requests for the comments that a page leaves out, in page order: (method, URL, cursor).
+
+    The addresses come from the page, so only two kinds are accepted, and only on the site of `base`.
+    """
+    site, found = urlsplit(base)[:2], []
+    for node in document.elements("faceplate-partial", "a"):
+        if node.tag == "a":
+            # A link in the place of the replies: they are too deep for MORE, and only the page of the comment has them.
+            if node.get("slot") != "children" or next(node.iterancestors("faceplate-partial"), None) is not None:
+                continue
+            address, cursor = join(base, (node.get("href") or "").strip()), None
+            branch = BRANCH.match(urlsplit(address).path)
+            wanted = branch is not None and branch.group(1).lower() == (thread or "").lower()
+        else:
+            address = join(base, (node.get("src") or "").strip())
+            cursor = next(iter(node.xpath('.//input[@name="cursor"]/@value')), None)
+            wanted = cursor is not None and urlsplit(address).path.startswith(MORE)
+        if wanted and urlsplit(address)[:2] == site:
+            found.append(("GET" if cursor is None else "POST", address, cursor))
+    return found
+
+
+def add_comments(document, base, known, top):
+    """Put the comments of an answer into the tree, each one below its parent."""
+    for node in document.elements("shreddit-comment"):
+        found = comment_id(node)
+        if not found or found in known:
+            continue
+        parent = (node.get("parentid") or "").removeprefix("t1_") or None
+        above = known.get(parent)
+        if parent and above is None:
+            # A reply to a comment that the tree does not have: it has no place.
+            continue
+        # The page of one comment counts the depth from that comment, so the depth comes from the parent.
+        comment = www_comment(node, base, above["depth"] + 1 if above else 0)
+        known[found] = comment
+        (above["replies"] if above else top).append(comment)
+
+
+def size(comments):
+    return sum(1 + size(comment["replies"]) for comment in comments)
+
+
+def expand(page, data, client, limit):
+    """Load comments that the www page leaves out, with at most `limit` requests. Returns a warning, or None.
+
+    `data` changes in place. Each "more replies" element of the page gives one request, in page order.
+    An answer can have more of these elements: they go to the end of the line. The requests stop at
+    the first one that fails, because the next ones would get the same refusal.
+    """
+    if page.document is None or not page.document.root.xpath("//shreddit-post"):
+        return NO_EFFECT if data.get("more_comments") else None
+    known, top = {}, data["comments"]
+    line = deque(top)
+    while line:
+        comment = line.popleft()
+        if comment["id"]:
+            known[comment["id"]] = comment
+        line.extend(comment["replies"])
+    # A page can have the same request more than one time.
+    waiting = deque(dict.fromkeys(requests_in(page.document, page.url, data.get("id"))))
+    seen = set(waiting)
+    token = client.cookie("csrf_token") or ""
+    sent, problem = 0, None
+    while waiting and sent < limit:
+        method, address, cursor = waiting.popleft()
+        if sent:
+            time.sleep(PAUSE)
+        sent += 1
+        try:
+            if method == "POST":
+                answer = client.load(method, address, {"cursor": cursor, "csrf_token": token}, PARTIAL)
+            else:
+                answer = client.load(method, address)
+        except ScrapeError as error:
+            problem = error.message
+            break
+        if answer.document is None:
+            continue
+        add_comments(answer.document, page.url, known, top)
+        # The addresses are joined to the URL of the thread page, not to the URL of the answer, which a redirect can change.
+        for request in requests_in(answer.document, page.url, data.get("id")):
+            if request not in seen:
+                seen.add(request)
+                waiting.append(request)
+    total = data.get("num_comments")
+    data["more_comments"] = max(0, total - size(top)) if total is not None else 0
+    return f"comment request {sent} failed, and no more were sent: {problem}" if problem else None
 
 
 # MARK: output

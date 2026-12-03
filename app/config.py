@@ -49,6 +49,7 @@ class Settings:
     max_timeout: float = 90
     max_bytes: int = 10 << 20
     max_redirects: int = 5
+    max_comment_requests: int = 100
     fallbacks: bool = True
     challenge_seconds: float = 10
     # RLIMIT_DATA for the solver. Deno reserves about 370 MB at start, so this leaves the scripts about 400 MB.
@@ -80,6 +81,7 @@ class Settings:
             max_timeout=_number(env, "MAX_TIMEOUT", 90, float, least=1),
             max_bytes=_number(env, "MAX_BYTES", 10 << 20, least=1024),
             max_redirects=_number(env, "MAX_REDIRECTS", 5, least=0),
+            max_comment_requests=_number(env, "MAX_COMMENT_REQUESTS", 100, least=0),
             fallbacks=_flag(env, "FALLBACKS", True),
             challenge_seconds=_number(env, "CHALLENGE_SECONDS", 10, float, least=1),
             challenge_kb=_number(env, "CHALLENGE_KB", 768 << 10, least=1),

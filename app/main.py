@@ -72,6 +72,7 @@ class ScrapeRequest(BaseModel):
     max_bytes: int | None = Field(default=None, description="Stop the body read at this size and add a warning. From 1024 to MAX_BYTES.")
     headers: dict[str, str] = Field(default={}, description="Only `accept-language`, `cookie`, and `referer`.")
     embedded_data: bool = Field(default=False, description="The generic `json` output also includes large embedded data, such as `__NEXT_DATA__`.")
+    max_comment_requests: int = Field(default=0, description="Reddit threads: the most extra requests that load the comments the page leaves out. From 0 to MAX_COMMENT_REQUESTS.")
 
 
 def error_body(code, message, status_code=None, route=None, elapsed_ms=0):
@@ -186,6 +187,7 @@ def create_app():
         max_bytes: int | None = None,
         headers: str | None = Query(default=None, description='A JSON object, for example {"accept-language": "en-US"}.'),
         embedded_data: bool = False,
+        max_comment_requests: int = 0,
     ):
         started = time.monotonic()
         try:
@@ -197,7 +199,7 @@ def create_app():
         result, failed, request_id = guarded(scrape.Options(
             url=url, formats=[format], only_main_content=only_main_content, extractor=extractor, browser=browser, proxy=proxy,
             proxy_country=proxy_country, fallbacks=fallbacks, solve_challenges=solve_challenges, timeout=timeout, max_bytes=max_bytes,
-            headers=given, embedded_data=embedded_data))
+            headers=given, embedded_data=embedded_data, max_comment_requests=max_comment_requests))
         if failed:
             return failed
         content = result[format]

@@ -15,7 +15,7 @@ How the three supported sites are doing as of 2026-12-03. All of this was tested
 
 | Site | State | Notes |
 | --- | --- | --- |
-| Reddit thread | Working. 3 of 3 live runs passed. | The JSON endpoint returned 403 and old.reddit served a login page, so the data came from the www page once the solver had passed its JavaScript check. That page only has the first 25 or so comments. |
+| Reddit thread | Working. 3 of 3 live runs passed. | The JSON endpoint returned 403 and old.reddit served a login page, so the data came from the www page once the solver had passed its JavaScript check. That page only has the first 25 or so comments. `max_comment_requests` loads more of them. |
 | Zillow listing | Working. 3 of 3 live runs passed. | One direct request. Only tested on a home that isn't for sale. |
 | Amazon product | Partly working. You always get the product, but not always the price. | Amazon blocks the browser route in bursts, and the fallback finds the price on some products but not all of them. |
 
@@ -69,6 +69,7 @@ Only `url` is required.
 | `max_bytes` | 1024 to `MAX_BYTES` | `MAX_BYTES` | Stop reading the body here and add a warning. |
 | `headers` | object | `{}` | Only `accept-language`, `cookie`, and `referer`. Anything else would break the browser fingerprint. Cookies are only sent to the host in `url`. |
 | `embedded_data` | bool | `false` | Include large embedded data such as `__NEXT_DATA__` in the generic `json` output. |
+| `max_comment_requests` | 0 to `MAX_COMMENT_REQUESTS` | `0` | Reddit threads only. The most extra requests the service may send to load comments the page leaves out. See [Site extractors](#site-extractors). |
 
 A successful response (HTTP 200) only has keys for the formats you asked for:
 
@@ -156,9 +157,30 @@ With `extractor: auto` the service picks an extractor from the URL. `json` then 
 
 How each one gets its data:
 
-- **Reddit.** Three URLs are tried in order: the JSON endpoint (`/comments/<id>.json`), the old.reddit page, and the www page. The www page puts a JavaScript check in front, which the solver passes. It only carries the first comments (about 25), and `more_comments` tells you how many are missing.
+- **Reddit.** Three URLs are tried in order: the JSON endpoint (`/comments/<id>.json`), the old.reddit page, and the www page. The www page puts a JavaScript check in front, which the solver passes. It only carries the first comments (about 25), and `more_comments` tells you how many are missing. Set `max_comment_requests` to load more (see below).
 - **Amazon.** The service fetches `https://<host>/dp/<ASIN>`, which drops tracking parameters. A page with no `#productTitle` is treated as a block. That covers CAPTCHA pages and both versions of the "Continue shopping" page. When Amazon strips the price block, as it does for link-preview agents, the extractor reads `price` and `availability` from the card for the same ASIN in "Frequently bought together", if the page has one. A product with neither `price` nor `availability` counts as incomplete (see [How a scrape works](#how-a-scrape-works)).
 - **Zillow.** The data sits in `<script id="__NEXT_DATA__">`. The extractor walks the whole tree looking for the object with the zpid from the URL, so it survives Zillow moving things around. For a home that isn't for sale, `price` is Zillow's estimate.
+
+### More Reddit comments
+
+The www page loads the comments it leaves out when a reader opens "more replies". With `max_comment_requests` above 0, the service sends those same requests, on the session that loaded the page:
+
+- Each "more replies" element on the page is one `POST` to `/svc/shreddit/more-comments/...`, with the element's cursor and the session's `csrf_token` cookie. No login and no API key.
+- Replies below a certain depth aren't served that way. The page links to the comment's own page instead, and the service fetches that page with a `GET`.
+- Requests go out in page order, so the replies to the top comments come first. An answer can hold more "more replies" elements, and those go to the back of the queue.
+- New comments are attached to their parent by ID. `more_comments` is counted again at the end, and `route.attempts` includes the extra requests.
+- The service waits 0.25 seconds between two of these requests. It stops at the first one that fails and gives you what it has, with a warning. The same goes for the deadline, so raise `timeout` for a large thread.
+- It only works on the www page. If the thread came from the JSON endpoint or old.reddit, you get a warning and no extra requests.
+
+One live thread on 2026-12-03, with 225 comments by Reddit's count:
+
+| `max_comment_requests` | Requests sent | Comments | Deepest reply | Time |
+| --- | --- | --- | --- | --- |
+| `0` | 3 | 25 | depth 1 | 1.5 s |
+| `10` | 13 | 69 | depth 3 | 6.0 s |
+| `100` | 46 | 208 | depth 12 | 23.4 s |
+
+The first 3 requests are the three URLs of the fetch plan. The last run stopped at 43 comment requests because nothing was left to load. The 17 comments it didn't reach weren't looked into. Reddit's count can include comments it no longer shows.
 
 ### Notes from live testing
 
@@ -175,6 +197,7 @@ What Amazon actually sent on 2026-12-03, mostly for `https://www.amazon.com/dp/B
 - Amazon's Slackbot fallback through the HTTP API during a real block. In the most recent 3 runs of `make live`, Amazon didn't block the browser route, so the fallback never kicked in. It has been run on live pages with the browser route blocked on purpose, and it runs in `make test` against saved pages.
 - The solver on a live Anubis page (`https://lore.kernel.org/lkml/`), and the `make bots` benchmark. The solver did pass Reddit's JavaScript check live, and it passes a saved copy of that check in `make test`.
 - The Reddit extractor against live responses from the JSON endpoint and old.reddit. Those tests use pages written by hand from the documented structure.
+- `max_comment_requests` on more than a few threads, or on a very large one. It has run live on one thread of 225 comments and, for a handful of requests, on one of 22,715. How many of these requests Reddit allows before it rate-limits isn't known.
 - The Zillow extractor on a home that's for sale (with a price history), and on a block page.
 - Amazon domains other than `amazon.com`. Their price formats are tested, but not against live pages.
 
@@ -197,6 +220,8 @@ A route fails if the page is blocked or the site extractor finds nothing. A resp
 Incomplete data is handled differently. If a site extractor returns data but flags it as incomplete (an Amazon product with no `price` and no `availability`), the service keeps it and carries on to the next routes in case one does better. Once a link-preview agent has come back incomplete, the other link-preview agents are skipped, because only a browser route can do better.
 
 If no route is a clear success, you get the best page that wasn't blocked, with a warning. That's the incomplete data with the most fields filled in, or failing that the longest page. A small page with a script on it (`https://example.com/`, say) also gets that warning, after 3 attempts. Set `fallbacks: false` to stop after the first attempt.
+
+After a clear success, a site extractor can send follow-up requests on the same session and route to load more data. Today that's only `max_comment_requests` for Reddit. Each follow-up counts as an attempt, shares the deadline of the scrape, and can only go to the site the page came from.
 
 An HTML page with scripts and no text is treated as a JavaScript bot check. The solver runs its scripts offline and reports the first navigation they trigger. The service only follows that navigation if it stays on the same scheme, host, and port, and it does so on the same session. A route gets at most 2 solver rounds.
 
@@ -239,6 +264,7 @@ Worth knowing:
 | `MAX_TIMEOUT` | `90` | Seconds |
 | `MAX_BYTES` | `10485760` | Body limit in bytes |
 | `MAX_REDIRECTS` | `5` | |
+| `MAX_COMMENT_REQUESTS` | `100` | The largest `max_comment_requests` a request can ask for. `0` turns the option off. |
 | `FALLBACKS` | `true` | Default for the `fallbacks` option |
 | `CHALLENGE_SECONDS` | `10` | Solver timeout |
 | `CHALLENGE_KB` | `786432` | Solver memory limit (`ulimit -d`) |
@@ -275,6 +301,7 @@ The line has the host and path but not the query string, since query strings can
 - The URL is handed to curl in one fixed form, so two URL parsers can't disagree about the host.
 - Bot-check scripts only ever run in the solver: a Deno binary with no permissions beyond two environment variables, plus a time limit and a memory limit. Navigations are only followed to the same origin.
 - Request headers go through an allowlist, and URLs with user info are rejected.
+- Follow-up requests take their addresses from the page, so they're limited to the page's own origin and to two fixed path shapes. They go through the same IP checks as any other request.
 - The container runs as a non-root user on a read-only file system, with `/tmp` on tmpfs, no capabilities, `no-new-privileges`, and a memory limit.
 
 ## Tests
@@ -285,7 +312,7 @@ make live    # live acceptance test on the three targets
 make bots    # benchmark on 64 pages behind bot detection
 ```
 
-- `make test` builds the `test` stage of the `Dockerfile` and runs 120 tests with `--network none`. They run against a local stand-in website and a local CONNECT proxy (`tests/site.py`).
+- `make test` builds the `test` stage of the `Dockerfile` and runs 129 tests with `--network none`. They run against a local stand-in website and a local CONNECT proxy (`tests/site.py`).
 - `make live` needs a running container and three pages that exist today:
 
   ```sh
@@ -306,7 +333,7 @@ make bots    # benchmark on 64 pages behind bot detection
 - **No interaction.** No screenshots, clicks, logins, or CAPTCHA solving. That rules out PerimeterX "Press & Hold", image CAPTCHAs, and Amazon's "Continue shopping" button.
 - **No search, crawling, or job queue.** Ideas for later: `POST /v1/batch`, a cache with a `max_age` option, and webhooks.
 - **No guarantees.** Results depend on your IP and change over time. Site markup changes often. When an extractor returns `null` for a field you can see on the page, capture the page and update the extractor.
-- **Reddit.** Reddit rate-limits requests that aren't logged in, and the service never retries in a loop. For heavy use Reddit's OAuth API is the stable route, and it's out of scope here.
+- **Reddit.** Reddit rate-limits requests that aren't logged in, and the service never retries in a loop. `max_comment_requests` multiplies the requests of one scrape, and it uses an endpoint Reddit doesn't document and can change. For heavy use Reddit's OAuth API is the stable route, and it's out of scope here.
 - **Amazon.** See [Status](#status) for the "Continue shopping" block and the price gap. Separately, Amazon doesn't send the lower part of a product page (the full description and the "Product information" table) to clients without JavaScript, so `details` comes from the overview table near the title and `description` is `null`.
 - **Responsible use.** You're responsible for each site's terms of service and robots rules, and for how fast you send requests.
 

@@ -87,14 +87,29 @@ class Site(http.server.BaseHTTPRequestHandler):
             self.answer(200, b"<title>Thread</title><p>The thread</p>")
         elif path == "/via-proxy":
             self.answer(403 if self.server.blocks else 200, b"<p>Through the proxy</p>")
+        elif path == "/token":
+            self.answer(200, b"<title>Thread</title><p>The thread</p>", cookie="csrf_token=abc123; Path=/")
         else:
             self.answer(404, b"<p>Not here</p>")
 
-    def answer(self, status, body=b"", kind="text/html", location=None):
+    def do_POST(self):
+        path = urlsplit(self.path)
+        form = parse_qs(self.rfile.read(int(self.headers.get("content-length") or 0)).decode())
+        self.server.seen.append((path.path, self.headers.get("user-agent") or ""))
+        if path.path == "/more":
+            # An HTML fragment that shows what the request had.
+            sent = {"query": path.query, "form": form, **{name: self.headers.get(name) for name in ("cookie", "accept", "content-type")}}
+            self.answer(200, b"<div><p>" + json.dumps(sent).encode() + b"</p></div>", kind="text/vnd.site.partial+html")
+        else:
+            self.answer(404, b"<p>Not here</p>")
+
+    def answer(self, status, body=b"", kind="text/html", location=None, cookie=None):
         self.send_response(status)
         self.send_header("content-type", kind)
         if location:
             self.send_header("location", location)
+        if cookie:
+            self.send_header("set-cookie", cookie)
         self.send_header("content-length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)

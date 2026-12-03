@@ -11,6 +11,9 @@ A site extractor is a module with these functions:
 - optional: incomplete(data) -> a warning when the data lacks its main fields, else None. The scrape
   then tries the next routes, and gives this data only if no route gives complete data.
 - optional: indirect(url) and direct(url), for a URL whose redirect gives the real target
+- optional: expand(page, data, client, limit) -> a warning, or None. It loads more data into `data` with at
+  most `limit` requests, when the request asks for them. `client` is a scrape.Followups: it sends each
+  request on the session and the route of the page.
 """
 
 from ..errors import InvalidRequest

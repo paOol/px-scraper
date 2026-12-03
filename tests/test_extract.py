@@ -3,6 +3,7 @@
 The pages in tests/fixtures/ are live pages, saved on 2026-12-03 (see each .json file):
 
 - reddit_www: a thread page from www.reddit.com, after the solver passed the JavaScript check
+- reddit_more: the answer of www.reddit.com to one "more replies" request of that thread page
 - reddit_check: the JavaScript check that www.reddit.com sent first
 - reddit_block: Reddit's block page, with HTTP 403
 - zillow_listing: a listing page
@@ -15,15 +16,18 @@ The pages in tests/fixtures/ are live pages, saved on 2026-12-03 (see each .json
 In each Amazon page, the delivery city is replaced with "Example City" and the ZIP code with 00000.
 
 The other pages in this file are NOT live pages. They are written by hand from the documented
-structure of each site: Reddit's JSON answer, an old.reddit page, an Amazon product page with the
-older detail tables, a Zillow page with the older data layout, and a PerimeterX block page.
+structure of each site: Reddit's JSON answer, an old.reddit page, a small www.reddit.com page with
+its "more replies" answers, an Amazon product page with the older detail tables, a Zillow page with
+the older data layout, and a PerimeterX block page.
 On 2026-12-03, Reddit's JSON endpoint answered HTTP 403 and old.reddit sent its login page, so there
 is no live page for those two.
 """
 
 import json
 import os
+import re
 import unittest
+from unittest import mock
 
 from app import blocks, challenge, errors, extract, fetch, render
 from app.config import settings
@@ -105,8 +109,76 @@ Post body with [a link](https://example.com/).
 
 43 more comments are not shown."""
 
+# A www page in the structure of the live one, and the answers to its requests for more comments.
+SITE = "https://www.reddit.com"
+MORE = "/svc/shreddit/more-comments/test/t3_abc123"
+BRANCH = "/r/test/comments/abc123/comment/c4/?force-legacy-sct=1"
+
+
+def www_comment(name, author, parent=None, depth=0, inside=""):
+    above = f' parentid="t1_{parent}"' if parent else ""
+    return (f'<shreddit-comment author="{author}" thingid="t1_{name}" depth="{depth}"{above} score="3" created="2026-01-01T00:01:40.000000+0000">'
+            f'<div slot="comment"><p>Text of {name}</p></div>{inside}</shreddit-comment>')
+
+
+def more_replies(src, cursor, slot=' slot="children"'):
+    # The link inside is what a reader without JavaScript gets. It is not a request.
+    return (f'<faceplate-partial loading="action" src="{src}" method="post"{slot}><input type="hidden" name="cursor" value="{cursor}">'
+            f'<a slot="children" href="/r/test/comments/abc123/comment/c1/">more replies</a></faceplate-partial>')
+
+
+THREAD_WWW = (
+    '<html><body><shreddit-post id="t3_abc123" subreddit-name="test" post-title="A thread" author="poster" comment-count="9" score="10" upvote-ratio="0.91" '
+    'permalink="/r/test/comments/abc123/a_thread/" created-timestamp="2026-01-01T00:00:00.000000+0000" post-type="text"><div slot="text-body"><p>Body</p></div></shreddit-post>'
+    "<shreddit-comment-tree>" + www_comment("c1", "alice", inside=more_replies(MORE + "?startingDepth=1&amp;commentParentPositions=0", "cursor-1"))
+    + www_comment("c2", "bob") + more_replies(MORE + "?top-level=1", "cursor-top", "") + "</shreddit-comment-tree></body></html>")
+ANSWERS = {
+    # Replies to c1. The replies to c4 are too deep for this path: a link leads to the page of c4. More replies to c1 follow.
+    SITE + MORE + "?startingDepth=1&commentParentPositions=0": "<div>" + www_comment("c3", "carol", "c1", 1, www_comment(
+        "c4", "dave", "c3", 2, f'<a slot="children" href="{BRANCH}">more replies</a><a slot="more-comments-permalink" href="{BRANCH}">more replies</a>'))
+    + more_replies(MORE + "?startingDepth=1&amp;commentPositionOffset=1&amp;commentParentPositions=0", "cursor-2") + "</div>",
+    # More top comments. c2 is in the tree already. The parent of c8 is not in the tree. No other address is a request for comments.
+    SITE + MORE + "?top-level=1": "<div>" + www_comment("c2", "bob") + www_comment("c5", "erin") + www_comment("c8", "ghost", "c0", 1)
+    + more_replies("https://other.test" + MORE + "?top-level=1", "x", "") + more_replies("//other.test" + MORE, "x", "") + more_replies("/svc/shreddit/hover-card/abc", "x", "")
+    + more_replies("/api/v1/me", "x") + '<faceplate-partial src="/svc/shreddit/more-comments/test/t3_abc123?no-cursor=1"></faceplate-partial>'
+    + '<a slot="children" href="/r/test/comments/zzz999/comment/c9/">more replies</a><a slot="children" href="https://other.test/r/test/comments/abc123/comment/c9/">more replies</a>'
+    + '<a slot="children" href="/r/test/comments/abc123/a_thread/">more replies</a><a href="/r/test/comments/abc123/comment/c5/">permalink</a></div>',
+    # The page of c4 counts the depth from c4.
+    SITE + BRANCH: "<html><body><shreddit-comment-tree>" + www_comment("c4", "dave", "c3", 0, www_comment("c6", "frank", "c4", 1)) + "</shreddit-comment-tree></body></html>",
+    SITE + MORE + "?startingDepth=1&commentPositionOffset=1&commentParentPositions=0": "<div>" + www_comment("c7", "grace", "c1", 1) + "</div>",
+}
+
+
+class Answers:
+    """In the place of scrape.Followups: it answers each request from a table, and it keeps what was sent."""
+
+    def __init__(self, table):
+        self.table, self.sent = table, []
+
+    def cookie(self, name):
+        return {"csrf_token": "token-1"}.get(name)
+
+    def load(self, method, address, form=None, headers=None):
+        self.sent.append((method, address, form, headers))
+        answer = self.table.get(address)
+        if isinstance(answer, Exception):
+            raise answer
+        # Reddit answers an unknown cursor with an empty body.
+        return html_page(answer, address) if answer else fetch.Page(address, 200, "text/vnd.reddit.partial+html", "utf-8", b"")
+
+
+def shape(comments):
+    """The tree as (id, depth, replies), to compare."""
+    return [(comment["id"], comment["depth"], shape(comment["replies"])) for comment in comments]
+
 
 class Reddit(unittest.TestCase):
+    def setUp(self):
+        # No wait between two requests for more comments.
+        patch = mock.patch.object(reddit, "PAUSE", 0)
+        patch.start()
+        self.addCleanup(patch.stop)
+
     def test_match(self):
         for url in ["https://www.reddit.com/r/test/comments/abc123/a_thread/", "https://reddit.com/r/test/comments/abc123", "https://old.reddit.com/r/test/comments/abc123/a_thread/c1/",
                     "https://new.reddit.com/comments/abc123", "https://np.reddit.com/r/test/comments/ABC123/x/", "https://m.reddit.com/comments/abc123/", "https://redd.it/abc123",
@@ -174,6 +246,87 @@ class Reddit(unittest.TestCase):
         self.assertIn("\n## Comments\n\n- **gobearss** (1556): How do you balance family life", markdown)
         self.assertIn("\n  - **PresidentObama** (2951): It's hard", markdown)
         self.assertTrue(markdown.endswith("22690 more comments are not shown."))
+
+    def test_more_comments_of_the_www_page(self):
+        page = html_page(THREAD_WWW, SITE + "/r/test/comments/abc123/a_thread/")
+        data = reddit.extract(page)
+        self.assertEqual((shape(data["comments"]), data["num_comments"], data["more_comments"]), ([("c1", 0, []), ("c2", 0, [])], 9, 7))
+        client, clock = Answers(ANSWERS), mock.Mock()
+        with mock.patch.object(reddit, "time", clock), mock.patch.object(reddit, "PAUSE", 0.25):
+            self.assertIsNone(reddit.expand(page, data, client, 10))
+        form = {"cursor": "cursor-1", "csrf_token": "token-1"}
+        # Page order: the two requests of the page, then the requests of each answer.
+        self.assertEqual(client.sent, [
+            ("POST", SITE + MORE + "?startingDepth=1&commentParentPositions=0", form, reddit.PARTIAL),
+            ("POST", SITE + MORE + "?top-level=1", {**form, "cursor": "cursor-top"}, reddit.PARTIAL),
+            ("GET", SITE + BRANCH, None, None),
+            ("POST", SITE + MORE + "?startingDepth=1&commentPositionOffset=1&commentParentPositions=0", {**form, "cursor": "cursor-2"}, reddit.PARTIAL)])
+        self.assertEqual(clock.sleep.call_args_list, [mock.call(0.25)] * 3, "a wait before each request but the first")
+        self.assertEqual(shape(data["comments"]), [("c1", 0, [("c3", 1, [("c4", 2, [("c6", 3, [])])]), ("c7", 1, [])]), ("c2", 0, []), ("c5", 0, [])])
+        self.assertEqual(data["more_comments"], 2)
+        reply = data["comments"][0]["replies"][0]
+        self.assertEqual(reply, {"id": "c3", "author": "carol", "body": "Text of c3", "score": 3, "created_utc": 1767225700, "depth": 1, "replies": reply["replies"]})
+        self.assertIn("- **alice** (3): Text of c1\n  - **carol** (3): Text of c3\n    - **dave** (3): Text of c4\n      - **frank** (3): Text of c6\n  - **grace** (3): Text of c7\n- **bob**", reddit.markdown(data))
+        self.assertTrue(reddit.markdown(data).endswith("\n\n2 more comments are not shown."))
+
+    def test_more_comments_stop_at_the_limit(self):
+        page = html_page(THREAD_WWW, SITE + "/r/test/comments/abc123/a_thread/")
+        for limit, sent, tree in [(1, 1, [("c1", 0, [("c3", 1, [("c4", 2, [])])]), ("c2", 0, [])]), (2, 2, [("c1", 0, [("c3", 1, [("c4", 2, [])])]), ("c2", 0, []), ("c5", 0, [])])]:
+            with self.subTest(limit):
+                data, client = reddit.extract(page), Answers(ANSWERS)
+                self.assertIsNone(reddit.expand(page, data, client, limit))
+                self.assertEqual((len(client.sent), shape(data["comments"]), data["more_comments"]), (sent, tree, 9 - count(data["comments"])))
+        # A thread with no "more replies" element sends no request.
+        bare = html_page(re.sub(r"<faceplate-partial.*?</faceplate-partial>", "", THREAD_WWW), SITE + "/r/test/comments/abc123/a_thread/")
+        data, client = reddit.extract(bare), Answers(ANSWERS)
+        self.assertEqual((reddit.expand(bare, data, client, 10), client.sent, data["more_comments"]), (None, [], 7))
+        # Without the elements around them, the two links to the page of c1 are requests. The same request is sent one time.
+        twice = html_page(THREAD_WWW.replace("faceplate-partial", "div"), SITE + "/r/test/comments/abc123/a_thread/")
+        data, client = reddit.extract(twice), Answers(ANSWERS)
+        self.assertEqual((reddit.expand(twice, data, client, 10), client.sent), (None, [("GET", SITE + "/r/test/comments/abc123/comment/c1/", None, None)]))
+
+    def test_more_comments_stop_at_the_first_request_that_fails(self):
+        page = html_page(THREAD_WWW, SITE + "/r/test/comments/abc123/a_thread/")
+        data, client = reddit.extract(page), Answers({**ANSWERS, SITE + MORE + "?top-level=1": errors.Blocked("could not load the page: HTTP 429", 429)})
+        self.assertEqual(reddit.expand(page, data, client, 10), "comment request 2 failed, and no more were sent: could not load the page: HTTP 429")
+        self.assertEqual((len(client.sent), shape(data["comments"]), data["more_comments"]), (2, [("c1", 0, [("c3", 1, [("c4", 2, [])])]), ("c2", 0, [])], 5))
+        # An answer without comments is not a failure.
+        data, client = reddit.extract(page), Answers({})
+        self.assertEqual((reddit.expand(page, data, client, 10), len(client.sent), data["more_comments"]), (None, 2, 7))
+
+    def test_more_comments_come_only_from_the_www_page(self):
+        for page in [json_page(THREAD_JSON, "https://www.reddit.com/comments/abc123.json"), html_page(THREAD_OLD, "https://old.reddit.com/comments/abc123/?limit=500")]:
+            with self.subTest(page.kind):
+                data, client = reddit.extract(page), Answers(ANSWERS)
+                self.assertEqual((reddit.expand(page, data, client, 10), client.sent, data["more_comments"]), (reddit.NO_EFFECT, [], 43))
+                data["more_comments"] = 0
+                self.assertIsNone(reddit.expand(page, data, client, 10), "no warning for a thread that is complete")
+
+    def test_live_answer_with_more_comments(self):
+        page, answer = load("reddit_www"), load("reddit_more")
+        data = reddit.extract(page)
+        requests = reddit.requests_in(page.document, page.url, data["id"])
+        self.assertEqual((len(requests), {method for method, _, _ in requests}), (25, {"POST"}), "24 comments with more replies, and the next top comments")
+        self.assertEqual(requests[6][1], answer.url, "the saved answer is for the request of the seventh element")
+        self.assertEqual(requests[-1][1], "https://www.reddit.com/svc/shreddit/more-comments/IAmA/t3_z1c9z?top-level=1&comments-remaining=76&commentPositionOffset=15")
+        client = Answers({answer.url: answer.body})
+        self.assertIsNone(reddit.expand(page, data, client, 7))
+        self.assertEqual([sent[:2] for sent in client.sent], [request[:2] for request in requests[:7]])
+        self.assertEqual((client.sent[6][2], client.sent[6][3]), ({"cursor": requests[6][2], "csrf_token": "token-1"}, reddit.PARTIAL))
+        self.assertEqual((count(data["comments"]), data["more_comments"]), (34, 22681))
+        asked = data["comments"][2]
+        self.assertEqual((asked["id"], asked["author"], len(asked["replies"])), ("c60mmg8", "FifthSurprise", 1))
+        reply = asked["replies"][0]
+        self.assertEqual((reply["id"], reply["author"], reply["score"], reply["created_utc"], reply["depth"]), ("c60n8iu", "PresidentObama", 2165, 1346272559, 1))
+        self.assertTrue(reply["body"].startswith("The decision to surge our forces in afghanistan."))
+        self.assertEqual([(below["id"], below["depth"]) for below in reply["replies"]],
+                         [(name, 2) for name in ("c60nj24", "c60rwgt", "c610s4w", "c60nbb4", "c60tzvz", "c60njuo", "c60nnlr", "c60nqku")])
+        self.assertIn("\n- **FifthSurprise** (", reddit.markdown(data))
+        self.assertIn("\n  - **PresidentObama** (2165): The decision to surge", reddit.markdown(data))
+        self.assertIn("\n    - **mrautomatic17** (1311): Get us out of there.", reddit.markdown(data))
+        # The answer has its own "more replies" elements: 3 in replies, 1 for more replies to the first reply, and 1 for more replies to the comment.
+        further = reddit.requests_in(answer.document, page.url, data["id"])
+        self.assertEqual((len(further), {method for method, _, _ in further}, len(set(further) - set(requests))), (5, {"POST"}, 5))
 
     def test_live_javascript_check(self):
         page = load("reddit_check")

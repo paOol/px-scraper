@@ -85,7 +85,8 @@ def load(name):
         with open(path, "rb") as file:
             body = file.read()
     page = fetch.Page(about["url"], about["status"], about["content_type"], about.get("charset"), body)
-    if page.kind in fetch.HTML and body.strip():
+    # An HTML fragment has a document too, as in fetch.follow.
+    if (page.kind in fetch.HTML or page.kind.endswith("+html")) and body.strip():
         page.document = render.Document(body, page.url, page.charset)
     return page
 

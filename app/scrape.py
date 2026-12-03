@@ -12,6 +12,9 @@ A route fails when the page is blocked, or when the site extractor finds no data
 site extractor calls incomplete (an Amazon product without a price) does not end the scrape, because
 a later route can give more. If no route gives a clear success, the answer is the best page that
 was not blocked: the incomplete data with the most fields, else the longest page.
+
+After a clear success, a site extractor can send more requests on the same route to load more data
+(max_comment_requests, for a Reddit thread). See Followups.
 """
 
 import logging
@@ -19,11 +22,11 @@ import re
 import time
 import uuid
 from dataclasses import dataclass, field, replace
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
-from . import addresses, extract, fetch, proxy, render
+from . import addresses, challenge, extract, fetch, proxy, render
 from .config import settings
-from .errors import Blocked, ConnectionFailed, HttpError, InvalidRequest, ProxyError, ScrapeError, Timeout
+from .errors import Blocked, ConnectionFailed, ForbiddenAddress, HttpError, InvalidRequest, ProxyError, ScrapeError, Timeout
 from .extract import generic
 
 log = logging.getLogger("scraper")
@@ -53,6 +56,7 @@ class Options:
     max_bytes: int | None = None
     headers: dict = field(default_factory=dict)
     embedded_data: bool = False
+    max_comment_requests: int = 0
 
 
 def one_of(name, value, allowed):
@@ -86,6 +90,9 @@ def checked(options):
     max_bytes = settings.max_bytes if options.max_bytes is None else options.max_bytes
     if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or not 1024 <= max_bytes <= settings.max_bytes:
         raise InvalidRequest(f"max_bytes must be from 1024 to {settings.max_bytes}")
+    more = options.max_comment_requests
+    if isinstance(more, bool) or not isinstance(more, int) or not 0 <= more <= settings.max_comment_requests:
+        raise InvalidRequest(f"max_comment_requests must be from 0 to {settings.max_comment_requests}")
     if not isinstance(options.headers, dict):
         raise InvalidRequest("headers must be an object")
     headers = {}
@@ -191,6 +198,50 @@ def fields(data):
     return sum(value not in (None, "", [], {}) for value in data.values())
 
 
+class Followups:
+    """The requests that a site extractor sends after its page, to load more data.
+
+    They use the session, the route, and the deadline of the page, and each one counts as an attempt.
+    Their addresses come from the page, so they go only to the site of the page.
+    """
+
+    def __init__(self, session, route, limits, run, home):
+        self.session, self.route, self.limits, self.run, self.home = session, route, limits, run, home
+
+    def cookie(self, name):
+        """The value of a cookie that the site of the page set on this session, or None."""
+        host = urlsplit(self.home).hostname or ""
+        for cookie in self.session.cookies.jar:
+            domain = (cookie.domain or "").lstrip(".")
+            if cookie.name == name and (host == domain or host.endswith("." + domain)):
+                return cookie.value
+        return None
+
+    def load(self, method, address, form=None, headers=None):
+        """One request, with `form` as its form fields. Returns a fetch.Page. Raises a ScrapeError."""
+        if challenge.origin(address) != challenge.origin(self.home):
+            raise ForbiddenAddress("a follow-up request must go to the site of the page")
+        self.run.attempts += 1
+        try:
+            page = fetch.follow(self.session, self.route, self.limits, method, address, urlencode(form) if form else None, headers)
+        except ScrapeError as error:
+            log.debug({"event": "attempt", "attempt": self.run.attempts, "route": self.route.describe(), **place(address), "error": error.code, "message": error.message})
+            raise
+        log.debug({"event": "attempt", "attempt": self.run.attempts, "route": self.route.describe(), **place(address), "status": page.status, "bytes": len(page.body)})
+        return page
+
+
+def more_of(site, page, data, client, limit):
+    """Let the site extractor load more data into `data`, with at most `limit` requests. Returns its warnings."""
+    try:
+        note = site.expand(page, data, client, limit)
+    except Exception as error:
+        # As in data_of: a change in the site's markup must not fail the whole scrape.
+        log.warning({"event": "extractor_error", "extractor": site.NAME, "error": type(error).__name__})
+        note = f"the {site.NAME} extractor failed while it loaded more data: the output has the data from before the failure"
+    return [note] if note else []
+
+
 def on_route(session, route, limits, url, site, options, run):
     """Try each target of the plan on one route. Returns the response for a clear success, else None."""
     try:
@@ -221,7 +272,10 @@ def on_route(session, route, limits, url, site, options, run):
         log.debug({"event": "attempt", "attempt": run.attempts, "route": route.describe(page.challenge), **place(target), "status": page.status,
                    "bytes": len(page.body), "clear": clear})
         if clear:
-            return respond(options, run, limits, page, route, site, data)
+            notes = []
+            if data is not None and options.max_comment_requests and hasattr(site, "expand"):
+                notes = more_of(site, page, data, Followups(session, route, limits, run, page.url), options.max_comment_requests)
+            return respond(options, run, limits, page, route, site, data, notes)
         if data is not None:
             # Incomplete data is better than a page without data. Between two, the one with more fields is kept.
             better = held is None or fields(data) > fields(held)
@@ -250,7 +304,8 @@ def verdict(run):
     return ConnectionFailed("could not load the page: no route was tried")
 
 
-def respond(options, run, limits, page, route, site, data):
+def respond(options, run, limits, page, route, site, data, notes=()):
+    """The success response. `notes` are warnings from the requests of the site extractor for more data."""
     run.bytes = len(page.body)
     document = page.document
     main = options.only_main_content
@@ -266,6 +321,7 @@ def respond(options, run, limits, page, route, site, data):
         gap = gap_of(site, data)
         if gap:
             warnings.append(gap)
+        warnings.extend(notes)
     else:
         if site is not None:
             warnings.append(f"the {site.NAME} extractor found no data on this page: the output is from the generic extractor")

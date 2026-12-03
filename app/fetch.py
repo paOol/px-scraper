@@ -226,6 +226,18 @@ def load(session, route, limits, method, address, data=None, headers=None):
     return Loaded(address, status, kind, charset_of(response, body), body, truncated)
 
 
+def follow(session, route, limits, method, address, data=None, headers=None):
+    """One more request on the session of a page, for a site extractor that loads more data. No bot check is solved here.
+
+    An HTML answer gets a document. So does an HTML fragment, such as Reddit's text/vnd.reddit.partial+html.
+    """
+    loaded = load(session, route, limits, method, address, data, headers)
+    page = Page(loaded.url, loaded.status, loaded.kind, loaded.charset, loaded.body, loaded.truncated)
+    if (loaded.kind in HTML or loaded.kind.endswith("+html")) and loaded.body.strip():
+        page.document = render.Document(loaded.body, loaded.url, loaded.charset)
+    return page
+
+
 def fetch_in(session, route, limits, address):
     """Load a page on one route, through at most ROUNDS bot checks."""
     request = ("GET", address, None, None)

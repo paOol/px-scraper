@@ -245,6 +245,32 @@ class Fetching(unittest.TestCase):
             self.assertIsNone(fetch.locate(session, route, limits, self.base + "/page", lambda url: True))
             self.assertIsNone(fetch.locate(session, route, limits, self.base + "/loop", lambda url: False))
 
+    def test_follow_up_requests_of_a_site_extractor(self):
+        route, limits, state = fetch.Route(), fetch.Limits(scrape.time.monotonic() + 10, 1 << 20, 5), scrape.Run()
+        with fetch.open_session(route, limits, self.base) as session:
+            fetch.fetch_in(session, route, limits, self.base + "/token")
+            client = scrape.Followups(session, route, limits, state, self.base + "/token")
+            self.assertEqual((client.cookie("csrf_token"), client.cookie("other")), ("abc123", None))
+            page = client.load("POST", self.base + "/more?depth=1", {"cursor": "a b&c=d", "csrf_token": "abc123"},
+                               {"content-type": "application/x-www-form-urlencoded", "accept": "text/vnd.site.partial+html"})
+            # The answer is an HTML fragment. The request had the form, the headers, and the cookie of the session.
+            self.assertEqual((page.status, page.kind, page.url), (200, "text/vnd.site.partial+html", self.base + "/more?depth=1"))
+            self.assertEqual(json.loads(page.document.markdown()), {
+                "query": "depth=1", "form": {"cursor": ["a b&c=d"], "csrf_token": ["abc123"]}, "cookie": "csrf_token=abc123",
+                "accept": "text/vnd.site.partial+html", "content-type": "application/x-www-form-urlencoded"})
+            self.assertEqual(client.load("GET", self.base + "/page").document.markdown(), "Arrived")
+            self.assertIsNone(client.load("GET", self.base + "/data").document, "an answer that is not HTML has no document")
+            self.assertEqual(state.attempts, 3, "each request counts as an attempt")
+            # The addresses come from the page, so a request to another site is refused before it is sent.
+            self.site.seen.clear()
+            for address in [f"http://127.0.0.2:{self.site.server_port}/page", "http://127.0.0.1:1/page", f"https://127.0.0.1:{self.site.server_port}/page", "javascript:alert(1)"]:
+                with self.subTest(address), self.assertRaisesRegex(errors.ForbiddenAddress, "must go to the site of the page"):
+                    client.load("GET", address)
+            self.assertEqual((state.attempts, self.site.seen), (3, []))
+            with self.assertRaisesRegex(errors.HttpError, "HTTP 404"):
+                client.load("POST", self.base + "/nothing", {"cursor": "x"})
+            self.assertEqual(state.attempts, 4)
+
 
 if __name__ == "__main__":
     unittest.main()

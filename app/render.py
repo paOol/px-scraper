@@ -267,9 +267,9 @@ class Document:
             parts.append(lxml.html.tostring(node, encoding="unicode", with_tail=False))
         return "\n".join(parts)
 
-    def elements(self, tag):
-        """Every element with this tag, also in content after </html>."""
-        return [node for root in self.roots if isinstance(root.tag, str) for node in root.iter(tag)]
+    def elements(self, *tags):
+        """Every element with one of these tags, in page order, also in content after </html>."""
+        return [node for root in self.roots if isinstance(root.tag, str) for node in root.iter(*tags)]
 
     def link_count(self):
         """How many links lead to other pages, menus included. A bot check has next to none."""
