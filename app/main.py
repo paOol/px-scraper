@@ -24,7 +24,7 @@ from .errors import Busy, InvalidRequest, ScrapeError
 log = logging.getLogger("scraper")
 
 Format = Literal["markdown", "text", "html", "clean_html", "json", "links", "images"]
-Extractor = Literal["auto", "generic", "none", "reddit", "amazon", "zillow", "redfin", "realtor", "homes"]
+Extractor = Literal["auto", "generic", "none", "reddit", "amazon", "zillow", "redfin", "realtor", "homes", "google_maps"]
 Browser = Literal["safari", "chrome", "firefox"]
 Proxy = Literal["auto", "off", "on"]
 CONTENT_TYPES = {
@@ -63,7 +63,7 @@ class ScrapeRequest(BaseModel):
     formats: list[Format] = Field(default=["markdown"], min_length=1, description="The content to return. The response always includes `metadata`.")
     only_main_content: bool = Field(default=True, description="`markdown`, `text`, and `clean_html` use the `<main>` or `<article>` element when it holds most of the text.")
     extractor: Extractor = Field(default="auto", description="`auto` picks a site extractor by URL, else `generic`. `none` turns off `json` and the site-specific fetch plan.")
-    browser: Browser = Field(default="safari", description="The browser that the request impersonates. The User-Agent always matches it.")
+    browser: Browser = Field(default="safari", description="Browser profile for HTTP fetches. Google Maps automatically uses JavaScript-enabled Firefox.")
     proxy: Proxy | None = Field(default=None, description="`auto`, `off`, or `on`. The default comes from PROXY_MODE.")
     proxy_country: str | None = Field(default=None, description="A two-letter country code. It fills `{country}` in the proxy URL.")
     fallbacks: bool | None = Field(default=None, description="Try the link-preview user agents. The default comes from FALLBACKS.")

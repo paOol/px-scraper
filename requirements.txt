@@ -1,7 +1,11 @@
-# Exact versions: the newest releases on 2026-12-02.
+# Pinned runtime dependencies.
 curl_cffi==0.17.0
 lxml==6.2.1
 fastapi==0.165.0
+# FastAPI 0.165 passes positional arguments to the OpenTelemetry logger.
+opentelemetry-api==1.45.3
 uvicorn==0.55.0
 # Mozilla's CA list. curl_cffi uses it to check certificates (see CA_BUNDLE in app/fetch.py).
 certifi==2026.11.20
+playwright==1.65.3
+python-socks==3.2.2

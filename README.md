@@ -2,10 +2,10 @@
 
 One URL in, content out. You send a URL, and the service fetches the page, gets past bot checks where it can, and gives you back Markdown, text, HTML, or JSON.
 
-- **No headless browser.** Requests go out with a real browser's TLS and HTTP/2 fingerprint, using `curl_cffi`.
+- **Google Maps renders in Firefox.** Other URLs use the `curl_cffi` HTTP client.
 - **Bot checks run in a sandbox.** JavaScript challenges are solved offline in Deno with happy-dom, with no file, network, or process access.
 - **Site extractors** return clean JSON for Reddit threads, Amazon products, and Zillow listings.
-- **One property record for three sites.** Redfin, Realtor.com, and Homes.com pages come back with the same field names, mapped to the [Rizzly Vendor API](https://rizzly.io/api/docs): `zipcode`, never `zip`, `postal_code`, or `postalCode`.
+- **Shared property records.** Google Maps, Redfin, Realtor.com, and Homes.com use the same address fields, including `address_2` and `zipcode`. The field names follow the [Rizzly Vendor API](https://rizzly.io/api/docs).
 - **Proxies are optional.** The service tries a direct connection first and only then a proxy.
 
 The fetch core, the renderer, and the solver come from [sharp-search](https://github.com/Belluxx/sharp-search) (MIT). See `NOTICE`.
@@ -65,8 +65,8 @@ Only `url` is required.
 | `url` | http or https URL, up to 2048 characters | required | The page to scrape. URLs with user info (`user:pass@`) are rejected. |
 | `formats` | list of `markdown`, `text`, `html`, `clean_html`, `json`, `links`, `images` | `["markdown"]` | What to return. `metadata` is always included. |
 | `only_main_content` | bool | `true` | `markdown`, `text`, and `clean_html` use the `<main>` or `<article>` element when it holds more than half of the page's text. |
-| `extractor` | `auto`, `generic`, `none`, `reddit`, `amazon`, `zillow`, `redfin`, `realtor`, `homes` | `auto` | `auto` picks a site extractor from the URL and falls back to `generic`. `none` turns off `json` and the site-specific fetch plan. Asking for a site extractor that doesn't match the URL returns `invalid_request`. |
-| `browser` | `safari`, `chrome`, `firefox` | `safari` | Which browser to impersonate. The User-Agent always matches. |
+| `extractor` | `auto`, `generic`, `none`, `reddit`, `amazon`, `zillow`, `redfin`, `realtor`, `homes`, `google_maps` | `auto` | `auto` picks a site extractor from the URL and falls back to `generic`. `none` turns off `json` and the site-specific fetch plan. Asking for a site extractor that doesn't match the URL returns `invalid_request`. |
+| `browser` | `safari`, `chrome`, `firefox` | `safari` | Browser profile for HTTP fetches. Google Maps uses Firefox with JavaScript enabled. |
 | `proxy` | `auto`, `off`, `on` | from `PROXY_MODE` | See [Proxies](#proxies). `on` with no proxies configured returns `invalid_request`. |
 | `proxy_country` | two-letter country code | `null` | Fills `{country}` in the proxy URL, exactly as you wrote it. |
 | `fallbacks` | bool | `FALLBACKS` | Try the link-preview user agents (Slackbot, iMessage) when the browser route fails. |
@@ -96,7 +96,7 @@ A successful response (HTTP 200) only has keys for the formats you asked for:
 }
 ```
 
-- `route` is the route that produced the page. `agent` is `null` for the browser, or `slackbot` or `imessage`. `proxy` is `null` for a direct connection, or `proxy-<n>` for entry `n` of `PROXY_URLS`. `challenge` is `true` if the solver had to pass a bot check. `attempts` counts every fetch made during the scrape.
+- `route` is the route that produced the page. `agent` is `null` for the browser, or `slackbot` or `imessage`. `proxy` is `null` for a direct connection, or `proxy-<n>` for entry `n` of `PROXY_URLS`. `challenge` is `true` if the solver had to pass a bot check. `attempts` counts HTTP fetches or one rendered Maps session.
 - `links` is a list of `{"url", "text"}` and `images` is a list of `{"url", "alt"}`. URLs are absolute and deduplicated.
 - `html` is the body exactly as fetched. `clean_html` is the main content with scripts, menus, and comments removed, keeping only the `href`, `src`, `alt`, `title`, `colspan`, and `rowspan` attributes.
 - If a site extractor read JSON instead of a page (Reddit's JSON endpoint), `html` and `clean_html` are `null` and `warnings` says why.
@@ -162,7 +162,16 @@ With `extractor: auto` the service picks an extractor from the URL. `json` then 
 | `redfin_property` | `redfin.com/<ST>/<city>/<street>-<zip>/home/<id>`, with or without `/unit-<unit>` | The [property record](#property-records) |
 | `realtor_property` | `realtor.com/realestateandhomes-detail/<address>_M<id>` | The [property record](#property-records) |
 | `homes_property` | `homes.com/property/<address>/<id>/` | The [property record](#property-records) |
+| `google_maps_place` | Google Maps place and address searches, including Maps share links | The [property record](#property-records) from the rendered address |
 | `generic` | all other pages | `json_ld`, `open_graph`, `twitter`, `meta`, `embedded` |
+
+Either scrape endpoint accepts a Maps URL. This request searches for a street address and returns JSON and text.
+
+```json
+{"url": "https://www.google.com/maps/search/?api=1&query=350+Fifth+Avenue%2C+New+York%2C+NY+10118", "formats": ["json", "text"]}
+```
+
+A Maps request opens a fresh headless Firefox session, waits for the place or results list, and sets `route.rendered` to `true`. The place name is in `metadata.place_name`. Text and Markdown include the displayed name and address. A page with multiple matches returns the rendered page through the generic extractor. A verification or consent page returns `blocked`. The `max_bytes` setting limits the serialized HTML. One browser runs at a time per service process within the request deadlines. The browser uses the direct connection by default and honors a required proxy with one configured session.
 
 How each one gets its data:
 
@@ -176,7 +185,7 @@ How each one gets its data:
 
 ### Property records
 
-Redfin, Realtor.com, and Homes.com describe the same home in three vocabularies. The three extractors return one record. Its field names and value formats follow the [Rizzly Vendor API](https://rizzly.io/api/docs) field reference, so a record can go into a Ping without renaming anything. Every field is always present and is `null` when the page doesn't give the fact.
+Redfin, Realtor.com, and Homes.com describe the same home in three vocabularies. Their extractors and Google Maps return the same property record. Its field names and value formats follow the [Rizzly Vendor API](https://rizzly.io/api/docs) field reference, so a record can go into a Ping without renaming anything. Every field is always present and is `null` when the page doesn't give the fact.
 
 ```json
 {
@@ -220,9 +229,11 @@ Redfin, Realtor.com, and Homes.com describe the same home in three vocabularies.
 | `asking_price` | whole US dollars | The list price, only while `listing_status` is `true`. A sold home's price goes to `custom_data.last_sold_price`. |
 | `owned_years` | integer | Full years since the last recorded sale, on the day of the scrape. |
 
-`custom_data` holds what Rizzly has no field for, under the same names on all three sites: `site` (`redfin`, `realtor`, or `homes`), `url`, `property_id`, `status` (`for_sale`, `pending`, `coming_soon`, `sold`, `off_market`, or `for_rent`), `latitude`, `longitude`, `lot_sqft`, `stories`, `hoa_fee` (per month), `price_per_sqft`, `last_sold_date`, `last_sold_price`, `listed_date`, `days_on_market`, `rent_estimate`, `tax_year`, `tax_paid`, `tax_assessed_value`, `apn`, `county_fips`, `mls_id`, `mls_name`, `agent_name`, `broker_name`, `description`, and `photos`. Dates are `YYYY-MM-DD`.
+`custom_data` holds what Rizzly has no field for, under shared field names: `site` (`redfin`, `realtor`, `homes`, or `google_maps`), `url`, `property_id`, `status` (`for_sale`, `pending`, `coming_soon`, `sold`, `off_market`, or `for_rent`), `latitude`, `longitude`, `lot_sqft`, `stories`, `hoa_fee` (per month), `price_per_sqft`, `last_sold_date`, `last_sold_price`, `listed_date`, `days_on_market`, `rent_estimate`, `tax_year`, `tax_paid`, `tax_assessed_value`, `apn`, `county_fips`, `mls_id`, `mls_name`, `agent_name`, `broker_name`, `description`, and `photos`. Dates are `YYYY-MM-DD`.
 
 `original_data` holds the site's own wording behind a mapped field, keyed by that field's name, whenever the wording isn't the value. That's how Rizzly uses `original_data` too. It also keeps a number the record couldn't hold, such as 0 bedrooms.
+
+Google Maps reads the address row of a single place. The shared normalizer splits units into `address_2` and preserves leading zeroes in `zipcode`. If the displayed address cannot be split into US property fields, `original_data.address` preserves its wording. Property and listing facts that Maps does not supply stay `null`.
 
 The seller's side of a Rizzly lead (`first_name`, `phone`, `owner`, `timeframe`, and so on) isn't on a property page, so the record doesn't have those fields. For a condo and for a home in a park, `custom_data.lot_sqft` is the lot of the whole complex, because that's what the sites report.
 
@@ -379,7 +390,8 @@ The line has the host and path but not the query string, since query strings can
 - Only public IPs are reachable. The host is resolved for every request and every redirect, and anything that isn't a global address is rejected: private ranges, loopback, link-local, cloud metadata addresses, and their IPv4-mapped and NAT64 forms.
 - On a direct route curl is pinned to the IP that was checked (`CURLOPT_RESOLVE`), so it never does its own DNS lookup. That shuts out DNS rebinding. The service also compares the address curl actually reached against the checked one.
 - The URL is handed to curl in one fixed form, so two URL parsers can't disagree about the host.
-- Bot-check scripts only ever run in the solver: a Deno binary with no permissions beyond two environment variables, plus a time limit and a memory limit. Navigations are only followed to the same origin.
+- On HTTP routes the solver runs bot-check scripts in Deno with a time limit, a memory limit, and permissions for two environment variables. Solver navigations stay on the same origin.
+- The Maps browser connects through a local HTTPS tunnel that checks and pins public IPs for Maps and its asset hosts. Firefox verifies the destination's TLS certificate.
 - Request headers go through an allowlist, and URLs with user info are rejected.
 - Follow-up requests take their addresses from the page, so they're limited to the page's own origin and to two fixed path shapes. They go through the same IP checks as any other request.
 - The container runs as a non-root user on a read-only file system, with `/tmp` on tmpfs, no capabilities, `no-new-privileges`, and a memory limit.
@@ -393,7 +405,7 @@ make realty  # one home on Redfin, Realtor.com, and Homes.com, side by side
 make bots    # benchmark on 64 pages behind bot detection
 ```
 
-- `make test` builds the `test` stage of the `Dockerfile` and runs 166 tests with `--network none`. They run against a local stand-in website and a local CONNECT proxy (`tests/site.py`).
+- `make test` builds the `test` stage of the `Dockerfile` and runs the suite with `--network none`. The tests use a local stand-in website, a local CONNECT proxy, and browser responses served from fixtures.
 - `make live` needs a running container and pages that exist today. A site whose variable isn't set is skipped:
 
   ```sh
@@ -421,7 +433,7 @@ make bots    # benchmark on 64 pages behind bot detection
 
 ## Limits and non-goals
 
-- **No page rendering.** The solver runs scripts only to get past bot checks. If a site builds its content in the browser from later API calls, the service won't see much text. The site extractors get around this with embedded JSON and JSON endpoints.
+- **Page rendering.** Google Maps uses a JavaScript browser. Other sites use the initial HTTP response and their site extractor when available.
 - **No interaction.** No screenshots, clicks, logins, or CAPTCHA solving. That rules out PerimeterX "Press & Hold", image CAPTCHAs, and Amazon's "Continue shopping" button.
 - **No search, crawling, or job queue.** Ideas for later: `POST /v1/batch`, a cache with a `max_age` option, and webhooks.
 - **No guarantees.** Results depend on your IP and change over time. Site markup changes often. When an extractor returns `null` for a field you can see on the page, capture the page and update the extractor.

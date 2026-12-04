@@ -17,9 +17,10 @@ A site extractor is a module with these functions:
 """
 
 from ..errors import InvalidRequest
-from . import amazon, homes, realtor, reddit, redfin, zillow
+from . import amazon, google_maps, homes, realtor, reddit, redfin, zillow
 
-SITES = {"reddit": reddit, "amazon": amazon, "zillow": zillow, "redfin": redfin, "realtor": realtor, "homes": homes}
+SITES = {"reddit": reddit, "amazon": amazon, "zillow": zillow, "redfin": redfin, "realtor": realtor, "homes": homes,
+         "google_maps": google_maps}
 NAMES = ("auto", "generic", "none", *SITES)
 
 

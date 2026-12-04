@@ -1,6 +1,7 @@
 """The scrape: the route plan, the extractor choice, and the response.
 
-scrape() tries routes in order until one gives a usable page or the deadline passes:
+Google Maps uses one JavaScript browser session. For other URLs, scrape() tries HTTP routes
+in order until one gives a usable page or the deadline passes:
 
 1. Direct, browser impersonation, solver on.
 2. Direct, each link-preview agent (only with fallbacks).
@@ -24,10 +25,10 @@ import uuid
 from dataclasses import dataclass, field, replace
 from urllib.parse import urlencode, urlsplit
 
-from . import addresses, challenge, extract, fetch, proxy, render
+from . import addresses, challenge, extract, fetch, maps_browser, proxy, render
 from .config import settings
 from .errors import Blocked, ConnectionFailed, ForbiddenAddress, HttpError, InvalidRequest, ProxyError, ScrapeError, Timeout
-from .extract import generic
+from .extract import generic, google_maps
 
 log = logging.getLogger("scraper")
 
@@ -382,6 +383,23 @@ def run_routes(options, run):
             cookies[name] = value
     headers = {name: value for name, value in options.headers.items() if name != "cookie"}
     limits = fetch.Limits(run.started + options.timeout, options.max_bytes, settings.max_redirects, headers, cookies)
+    if google_maps.match(url):
+        upstream = proxy.pool().session(options.proxy_country) if options.proxy == "on" else None
+        run.route = fetch.Route("firefox", proxy=upstream, solve=False, rendered=True)
+        run.attempts = 1
+        fragment = urlsplit(options.url.strip()).fragment
+        page = maps_browser.load(url + ("#" + fragment if fragment else ""), limits, upstream)
+        details = google_maps.place_details(page) if site is google_maps else None
+        data = google_maps.record(page.url, details[1]) if details else None
+        out = respond(options, run, limits, page, run.route, site, data)
+        if details:
+            name, display = details
+            out["metadata"]["place_name"] = name
+            if "text" in out:
+                out["text"] = f"{name}\n{display}"
+            if "markdown" in out:
+                out["markdown"] = f"# {name}\n\n{display}"
+        return out
     for route in routes(options):
         if route.proxy in run.dead:
             continue

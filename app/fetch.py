@@ -41,11 +41,15 @@ class Route:
     agent: str | None = None
     proxy: object = None  # a proxy.ProxySession, or None for a direct route
     solve: bool = True
+    rendered: bool = False
 
     def describe(self, challenge=False, attempts=0):
         """The route as responses and logs show it. The proxy is only a label."""
-        return {"browser": self.browser, "agent": self.agent, "proxy": self.proxy.label if self.proxy else None,
-                "challenge": challenge, "attempts": attempts}
+        out = {"browser": self.browser, "agent": self.agent, "proxy": self.proxy.label if self.proxy else None,
+               "challenge": challenge, "attempts": attempts}
+        if self.rendered:
+            out["rendered"] = True
+        return out
 
 
 @dataclass

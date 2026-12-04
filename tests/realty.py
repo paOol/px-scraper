@@ -3,7 +3,7 @@
 Usage:  python3 tests/realty.py <url> [<url> ...]     the pages of ONE home on different sites
         python3 tests/realty.py -f <file>             one home on each line: its URLs, with spaces between them
 
-The three extractors give one record, with the field names of the Rizzly Vendor API (see
+Google Maps can also be compared for its address. The extractors give one record, with the field names of the Rizzly Vendor API (see
 app/extract/realty.py). For each home, this test prints the mapped fields of each site side by side,
 and names the fields on which the sites disagree. A disagreement is not always a fault of the
 extractor: two sites can have different numbers for one home.
@@ -24,7 +24,7 @@ FIELDS = ("address", "address_2", "city", "state", "zipcode", "county", "propert
           "property_value", "property_value_source", "asking_price", "owned_years")
 # Fields that depend on the site: its own estimate, and how much history it shows.
 OWN = ("property_value", "property_value_source", "owned_years")
-EXTRACTORS = ("redfin_property", "realtor_property", "homes_property")
+EXTRACTORS = ("redfin_property", "realtor_property", "homes_property", "google_maps_place")
 WIDTH = 26
 
 

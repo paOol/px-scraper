@@ -14,11 +14,14 @@ RUN case "$TARGETARCH" in \
 
 # The service. The solver binary needs glibc, so the image is Debian and not Alpine.
 FROM python:3.13-slim AS runtime
-ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PLAYWRIGHT_BROWSERS_PATH=/opt/playwright
 RUN useradd --system --uid 10001 --no-create-home app
 WORKDIR /srv
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 \
+ && pip install --no-cache-dir -r requirements.txt \
+ && playwright install --with-deps firefox \
+ && rm -rf /var/lib/apt/lists/*
 COPY --from=challenge /build/challenge /srv/bin/challenge
 COPY app/ /srv/app/
 USER app
