@@ -24,7 +24,7 @@ from .errors import Busy, InvalidRequest, ScrapeError
 log = logging.getLogger("scraper")
 
 Format = Literal["markdown", "text", "html", "clean_html", "json", "links", "images"]
-Extractor = Literal["auto", "generic", "none", "reddit", "amazon", "zillow"]
+Extractor = Literal["auto", "generic", "none", "reddit", "amazon", "zillow", "redfin", "realtor", "homes"]
 Browser = Literal["safari", "chrome", "firefox"]
 Proxy = Literal["auto", "off", "on"]
 CONTENT_TYPES = {

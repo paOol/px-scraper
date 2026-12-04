@@ -1,10 +1,14 @@
-"""Live acceptance test on the three targets (make live). Needs the network and a running container.
+"""Live acceptance test on the six targets (make live). Needs the network and a running container.
 
-Set these variables to pages that exist on the day of the test, because listings expire:
+Set these variables to pages that exist on the day of the test, because listings expire. A site
+without its variable is skipped:
 
-  LIVE_REDDIT_URL   a Reddit thread
-  LIVE_ZILLOW_URL   a Zillow listing
-  LIVE_AMAZON_URL   an Amazon product
+  LIVE_REDDIT_URL    a Reddit thread
+  LIVE_ZILLOW_URL    a Zillow listing
+  LIVE_AMAZON_URL    an Amazon product
+  LIVE_REDFIN_URL    a Redfin home page
+  LIVE_REALTOR_URL   a Realtor.com home page
+  LIVE_HOMES_URL     a Homes.com property page
 
 The test runs once with proxy=off and once with proxy=on. A site passes if one of the two runs
 gives the fields below. The test prints the route of each pass.
@@ -53,10 +57,26 @@ def amazon(data):
                                      ("price.display or availability", price.get("display") or data.get("availability"))] if not found]
 
 
+def home(data):
+    """The property record of Redfin, Realtor.com, and Homes.com: the address, and a status that is true or false."""
+    return [name for name, found in [("address", data.get("address")), ("city", data.get("city")), ("state", data.get("state")), ("zipcode", data.get("zipcode")),
+                                     ("listing_status", data.get("listing_status") is not None), ("property_type", data.get("property_type"))] if not found]
+
+
+def home_summary(data):
+    place = " ".join(part for part in (data.get("address"), data.get("address_2")) if part)
+    price = data.get("asking_price") if data.get("listing_status") else data.get("property_value")
+    return (f"{place}, {data.get('city')}, {data.get('state')} {data.get('zipcode')}, {(data.get('custom_data') or {}).get('status')}, {data.get('property_type')}, "
+            f"{data.get('bed')} bd, {data.get('bath')} ba, {data.get('sqft')} sqft, {'asking' if data.get('listing_status') else 'value'} {price}")
+
+
 TARGETS = [
     ("reddit", "LIVE_REDDIT_URL", "reddit_thread", reddit, lambda data: f"{data.get('title')!r} by u/{data.get('author')}, {len(data.get('comments') or [])} top comments"),
     ("zillow", "LIVE_ZILLOW_URL", "zillow_listing", zillow, lambda data: f"{(data.get('address') or {}).get('street')}, {data.get('status')}, price {data.get('price')}, {data.get('bedrooms')} bd"),
     ("amazon", "LIVE_AMAZON_URL", "amazon_product", amazon, lambda data: f"{(data.get('title') or '')[:60]!r}, {(data.get('price') or {}).get('display') or data.get('availability')}"),
+    ("redfin", "LIVE_REDFIN_URL", "redfin_property", home, home_summary),
+    ("realtor", "LIVE_REALTOR_URL", "realtor_property", home, home_summary),
+    ("homes", "LIVE_HOMES_URL", "homes_property", home, home_summary),
 ]
 
 

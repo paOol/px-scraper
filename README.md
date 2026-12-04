@@ -5,19 +5,23 @@ One URL in, content out. You send a URL, and the service fetches the page, gets 
 - **No headless browser.** Requests go out with a real browser's TLS and HTTP/2 fingerprint, using `curl_cffi`.
 - **Bot checks run in a sandbox.** JavaScript challenges are solved offline in Deno with happy-dom, with no file, network, or process access.
 - **Site extractors** return clean JSON for Reddit threads, Amazon products, and Zillow listings.
+- **One property record for three sites.** Redfin, Realtor.com, and Homes.com pages come back with the same field names, mapped to the [Rizzly Vendor API](https://rizzly.io/api/docs): `zipcode`, never `zip`, `postal_code`, or `postalCode`.
 - **Proxies are optional.** The service tries a direct connection first and only then a proxy.
 
 The fetch core, the renderer, and the solver come from [sharp-search](https://github.com/Belluxx/sharp-search) (MIT). See `NOTICE`.
 
 ## Status
 
-How the three supported sites are doing as of 2026-12-03. All of this was tested from one US home network with no proxy, so read it as a snapshot rather than a promise.
+How the supported sites are doing. Reddit, Zillow, and Amazon were last tested on 2026-12-03, and Redfin, Homes.com, and Realtor.com on 2026-12-04. All of this was tested from one US home network with no proxy, so read it as a snapshot rather than a promise.
 
 | Site | State | Notes |
 | --- | --- | --- |
 | Reddit thread | Working. 3 of 3 live runs passed. | The JSON endpoint returned 403 and old.reddit served a login page, so the data came from the www page once the solver had passed its JavaScript check. That page only has the first 25 or so comments. `max_comment_requests` loads more of them. |
 | Zillow listing | Working. 3 of 3 live runs passed. | One direct request. Only tested on a home that isn't for sale. |
 | Amazon product | Partly working. You always get the product, but not always the price. | Amazon blocks the browser route in bursts, and the fallback finds the price on some products but not all of them. |
+| Redfin home page | Working. 18 of 18 pages in the last live run. | The browser route got HTTP 202 every time, and the Slackbot route got the full page. Two requests per scrape. |
+| Homes.com property page | Working. 17 of 17 pages in the last live run. | The browser route hit an Akamai bot check and Slackbot got HTTP 403. The iMessage route got the page. Three requests per scrape. |
+| Realtor.com home page | Blocked. 0 of 5 scrapes. | HTTP 429 on all three routes, every time. The extractor works on the page data as a browser shows it, but the service can't fetch the page from this network. |
 
 Zillow's tested safe rate is 10 scrapes a minute, one at a time. On 2026-12-03, 253 scrapes at that pace (about 6 seconds apart, never more than 12 in any minute, 197 of them in one 25-minute run) all came back HTTP 200, with no block and no bot check. Nothing faster and nothing in parallel has been tested, so Zillow's actual limit isn't known.
 
@@ -61,7 +65,7 @@ Only `url` is required.
 | `url` | http or https URL, up to 2048 characters | required | The page to scrape. URLs with user info (`user:pass@`) are rejected. |
 | `formats` | list of `markdown`, `text`, `html`, `clean_html`, `json`, `links`, `images` | `["markdown"]` | What to return. `metadata` is always included. |
 | `only_main_content` | bool | `true` | `markdown`, `text`, and `clean_html` use the `<main>` or `<article>` element when it holds more than half of the page's text. |
-| `extractor` | `auto`, `generic`, `none`, `reddit`, `amazon`, `zillow` | `auto` | `auto` picks a site extractor from the URL and falls back to `generic`. `none` turns off `json` and the site-specific fetch plan. Asking for a site extractor that doesn't match the URL returns `invalid_request`. |
+| `extractor` | `auto`, `generic`, `none`, `reddit`, `amazon`, `zillow`, `redfin`, `realtor`, `homes` | `auto` | `auto` picks a site extractor from the URL and falls back to `generic`. `none` turns off `json` and the site-specific fetch plan. Asking for a site extractor that doesn't match the URL returns `invalid_request`. |
 | `browser` | `safari`, `chrome`, `firefox` | `safari` | Which browser to impersonate. The User-Agent always matches. |
 | `proxy` | `auto`, `off`, `on` | from `PROXY_MODE` | See [Proxies](#proxies). `on` with no proxies configured returns `invalid_request`. |
 | `proxy_country` | two-letter country code | `null` | Fills `{country}` in the proxy URL, exactly as you wrote it. |
@@ -155,6 +159,9 @@ With `extractor: auto` the service picks an extractor from the URL. `json` then 
 | `reddit_thread` | `reddit.com/r/<sub>/comments/<id>/...`, `/comments/<id>`, `redd.it/<id>`, share links `/r/<sub>/s/<code>` | `id`, `subreddit`, `title`, `author`, `created_utc`, `score`, `upvote_ratio`, `num_comments`, `flair`, `over_18`, `url`, `permalink`, `selftext`, `is_self`, `comments` (tree of `id`, `author`, `body`, `score`, `created_utc`, `depth`, `replies`), `more_comments` |
 | `amazon_product` | `amazon.<tld>/dp/<ASIN>`, `/gp/product/<ASIN>`, `/gp/aw/d/<ASIN>`, `/<slug>/dp/<ASIN>` | `asin`, `url`, `title`, `brand`, `price` and `list_price` (`amount`, `currency`, `display`), `availability`, `rating`, `review_count`, `bullets`, `description`, `images`, `categories`, `details`, `seller` |
 | `zillow_listing` | `zillow.com/homedetails/<slug>/<zpid>_zpid/` | `zpid`, `url`, `status`, `price`, `currency`, `address`, `latitude`, `longitude`, `bedrooms`, `bathrooms`, `living_area_sqft`, `lot_size`, `lot_size_unit`, `year_built`, `home_type`, `hoa_fee`, `zestimate`, `rent_zestimate`, `days_on_zillow`, `description`, `photos`, `price_history`, `tax_history`, `facts`, `broker` |
+| `redfin_property` | `redfin.com/<ST>/<city>/<street>-<zip>/home/<id>`, with or without `/unit-<unit>` | The [property record](#property-records) |
+| `realtor_property` | `realtor.com/realestateandhomes-detail/<address>_M<id>` | The [property record](#property-records) |
+| `homes_property` | `homes.com/property/<address>/<id>/` | The [property record](#property-records) |
 | `generic` | all other pages | `json_ld`, `open_graph`, `twitter`, `meta`, `embedded` |
 
 How each one gets its data:
@@ -162,6 +169,62 @@ How each one gets its data:
 - **Reddit.** Three URLs are tried in order: the JSON endpoint (`/comments/<id>.json`), the old.reddit page, and the www page. The www page puts a JavaScript check in front, which the solver passes. It only carries the first comments (about 25), and `more_comments` tells you how many are missing. Set `max_comment_requests` to load more (see below).
 - **Amazon.** The service fetches `https://<host>/dp/<ASIN>`, which drops tracking parameters. A page with no `#productTitle` is treated as a block. That covers CAPTCHA pages and both versions of the "Continue shopping" page. When Amazon strips the price block, as it does for link-preview agents, the extractor reads `price` and `availability` from the card for the same ASIN in "Frequently bought together", if the page has one. A product with neither `price` nor `availability` counts as incomplete (see [How a scrape works](#how-a-scrape-works)).
 - **Zillow.** The data sits in `<script id="__NEXT_DATA__">`. The extractor walks the whole tree looking for the object with the zpid from the URL, so it survives Zillow moving things around. For a home that isn't for sale, `price` is Zillow's estimate.
+- **Redfin.** The page embeds the answers to its own API calls in a script that sets `__reactServerState.InitialContext`. The extractor reads them by the end of their path (`/aboveTheFold`, `/belowTheFold`, `/mainHouseInfoPanelInfo`, `/avm`), since the version in the path changes.
+- **Realtor.com.** The data sits in `<script id="__NEXT_DATA__">`, in the object whose `property_id` matches the `M<id>` at the end of the URL.
+- **Homes.com.** The address and the main facts come from the page's schema.org data. Everything else is only in the markup: the status pill, the exact bathroom count, the county in the breadcrumbs, the "Property History" table, and the estimate.
+- The three property extractors fall back to the page's schema.org `RealEstateListing` when the richer data isn't there, which still gives the address, beds, baths, size, year, and (for a listing) the price.
+
+### Property records
+
+Redfin, Realtor.com, and Homes.com describe the same home in three vocabularies. The three extractors return one record. Its field names and value formats follow the [Rizzly Vendor API](https://rizzly.io/api/docs) field reference, so a record can go into a Ping without renaming anything. Every field is always present and is `null` when the page doesn't give the fact.
+
+```json
+{
+  "address": "1 Example Ln",
+  "address_2": "Unit 105",
+  "city": "Huntington Beach",
+  "state": "CA",
+  "zipcode": "92649",
+  "county": "Orange",
+  "property_type": "condo",
+  "sqft": 733,
+  "year_built": 1983,
+  "bed": 1,
+  "bath": 1.5,
+  "listing_status": true,
+  "property_value": 556453,
+  "property_value_source": "online",
+  "asking_price": 559900,
+  "owned_years": 11,
+  "custom_data": {"site": "redfin", "url": "https://www.redfin.com/CA/...", "property_id": "1234567", "status": "for_sale", "...": "..."},
+  "original_data": {"address": "1 Example Lane #105", "county": "Orange County", "property_type": "Condo/Co-op", "listing_status": "Active"}
+}
+```
+
+| Field | Format | Where it comes from |
+| --- | --- | --- |
+| `address` | street line, no unit | The street suffix is written the USPS way, so Homes.com's "116 Knob Creek" and Redfin's "116 Knob Crk" both come out as `116 Knob Crk`. On Redfin the line is built from Redfin's own record of the home, because an agent's listing often drops the suffix ("17342 Wild Rose") or puts the unit in the house number ("4682-B103 Warner Ave"). |
+| `address_2` | `Unit 105`, `Ste 200`, `Lot 12` | `#105` (Redfin), `Apt 105` (Realtor.com), and `Unit 105` (Homes.com) all become `Unit 105`. |
+| `city` | text | |
+| `state` | 2 uppercase letters | A full state name is converted. |
+| `zipcode` | 5 digits | A ZIP+4 loses its last part. |
+| `county` | name without "County" or "Parish" | |
+| `property_type` | a Rizzly value: `single family`, `condo`, `townhouse`, `duplex`, `triplex`, `quadruplex`, `5+ unit`, `mobile - owned land`, `mobile - rented land`, `land`, `agricultural`, `commercial`, `industrial`, `office` | Mapped from the site's wording. A multi-family home needs a unit count to become `duplex`, `triplex`, or `quadruplex`. A mobile home is on rented land when the listing states a land lease or the home has a unit number, as homes in a park do. Wording that maps to nothing gives `null`. |
+| `sqft` | integer above 0 | Living area. |
+| `year_built` | integer | |
+| `bed` | integer above 0 | A studio's 0 gives `null`, as Rizzly requires more than 0. |
+| `bath` | number, a half bath is 0.5 | Homes.com rounds this to a whole number in its schema.org data (5.5 becomes 6, 6.5 becomes 6), so it's read from the line under the address. |
+| `listing_status` | boolean | `true` when the home is for sale, under contract, or coming soon. `false` when it's sold, off the market, or a rental. |
+| `property_value` | whole US dollars | The site's own estimate: the Redfin Estimate, Realtor.com's best estimate, or Homes.com's estimated value. Homes.com shows none for a home that's on the market. |
+| `property_value_source` | `online` | Set whenever `property_value` is. |
+| `asking_price` | whole US dollars | The list price, only while `listing_status` is `true`. A sold home's price goes to `custom_data.last_sold_price`. |
+| `owned_years` | integer | Full years since the last recorded sale, on the day of the scrape. |
+
+`custom_data` holds what Rizzly has no field for, under the same names on all three sites: `site` (`redfin`, `realtor`, or `homes`), `url`, `property_id`, `status` (`for_sale`, `pending`, `coming_soon`, `sold`, `off_market`, or `for_rent`), `latitude`, `longitude`, `lot_sqft`, `stories`, `hoa_fee` (per month), `price_per_sqft`, `last_sold_date`, `last_sold_price`, `listed_date`, `days_on_market`, `rent_estimate`, `tax_year`, `tax_paid`, `tax_assessed_value`, `apn`, `county_fips`, `mls_id`, `mls_name`, `agent_name`, `broker_name`, `description`, and `photos`. Dates are `YYYY-MM-DD`.
+
+`original_data` holds the site's own wording behind a mapped field, keyed by that field's name, whenever the wording isn't the value. That's how Rizzly uses `original_data` too. It also keeps a number the record couldn't hold, such as 0 bedrooms.
+
+The seller's side of a Rizzly lead (`first_name`, `phone`, `owner`, `timeframe`, and so on) isn't on a property page, so the record doesn't have those fields. For a condo and for a home in a park, `custom_data.lot_sqft` is the lot of the whole complex, because that's what the sites report.
 
 ### More Reddit comments
 
@@ -193,6 +256,16 @@ What Amazon actually sent on 2026-12-03, mostly for `https://www.amazon.com/dp/B
 - **Slackbot (7 requests, 3 products):** a product page every time. On the in-stock products the price block was always stripped. All 4 pages for the test product had the price in "Frequently bought together", and it matched the browser page. A second product had no such widget, so no price. A third was "Currently unavailable." on both routes.
 - **iMessage (2 requests):** a product page with no price anywhere and no rating. That's why the service skips iMessage once Slackbot has come back incomplete.
 
+What the three property sites sent on 2026-12-04, with 6 seconds between requests:
+
+- **Redfin (about 45 home pages).** Every browser request for a home page got HTTP 202, which the service counts as a bot check. Every Slackbot request got the full page (1.0 to 1.3 MB), with nothing held back. A ZIP code page (`/zipcode/<zip>`) loaded on the browser route once and on the Slackbot route twice.
+- **Homes.com (about 45 property pages).** The browser route ended in an Akamai bot check and Slackbot in HTTP 403, every time. The iMessage route got the page (0.13 to 0.3 MB) every time.
+- **Realtor.com (5 scrapes).** HTTP 429 on the browser, Slackbot, and iMessage routes. The same pages opened normally in a desktop browser on the same network.
+- **Same home, two sites.** In the last run, 17 homes were scraped on both Redfin and Homes.com. For 13 of them every mapped field matched, leaving aside each site's own estimate. The other 4 are differences in the sites' data, not in the mapping: 2 new builds where Homes.com has no year built and a slightly different price, 1 condo that Redfin lists without its unit number, and 1 where Homes.com writes the unit inside the street line with no marker ("4682 B103 Warner Ave").
+- **Same home, three sites.** For 2 homes the Realtor.com record was built from the page data a browser showed and compared by hand with the other two. All mapped fields matched except the estimates, and for one condo the last sale, where Realtor.com has an older sale on record than the other two.
+- **Against Zillow.** 9 of the homes are in a list scraped from Zillow two days earlier. Beds, living area, year built, and list price matched. Baths didn't, because Zillow counts a half bath as 1 (7 baths where the record says 6.5).
+- **What live testing changed.** Three rules in the property record exist because the first live runs disagreed: the USPS street suffix, building Redfin's street line from its own record, and reading Homes.com's bathrooms from the markup. A Homes.com page that says "Not listed for sale" was also being read as for sale, which is fixed and has a saved page in the tests.
+
 ### What hasn't been tested
 
 - Proxy routes against a real provider. The proxy tests run against a local CONNECT proxy.
@@ -202,6 +275,11 @@ What Amazon actually sent on 2026-12-03, mostly for `https://www.amazon.com/dp/B
 - `max_comment_requests` on more than a few threads, or on a very large one. It has run live on one thread of 225 comments and, for a handful of requests, on one of 22,715. How many of these requests Reddit allows before it rate-limits isn't known.
 - The Zillow extractor on a home that's for sale (with a price history), and on a block page.
 - Amazon domains other than `amazon.com`. Their price formats are tested, but not against live pages.
+- The Realtor.com extractor against a page fetched by the service. Realtor.com blocked every route, so its tests use the data of two live pages as a browser showed them, cut down to the fields the extractor reads.
+- Property pages outside Orange County, California. Every Redfin and Homes.com page tested so far is from there, so county names without "County" (Louisiana parishes, Alaska boroughs, Virginia's independent cities) haven't come up.
+- Rentals, land, and multi-family homes on the three property sites. Their type mapping is tested with each site's wording, not with live pages.
+- A Redfin page for a sold home, and Redfin's `Pending` status. Both are tested with data written by hand in Redfin's structure.
+- Finding a home's page from its address. See [Limits](#limits-and-non-goals).
 
 ## How a scrape works
 
@@ -310,24 +388,36 @@ The line has the host and path but not the query string, since query strings can
 
 ```sh
 make test    # offline tests, in the image with no network
-make live    # live acceptance test on the three targets
+make live    # live acceptance test on the six targets
+make realty  # one home on Redfin, Realtor.com, and Homes.com, side by side
 make bots    # benchmark on 64 pages behind bot detection
 ```
 
-- `make test` builds the `test` stage of the `Dockerfile` and runs 129 tests with `--network none`. They run against a local stand-in website and a local CONNECT proxy (`tests/site.py`).
-- `make live` needs a running container and three pages that exist today:
+- `make test` builds the `test` stage of the `Dockerfile` and runs 166 tests with `--network none`. They run against a local stand-in website and a local CONNECT proxy (`tests/site.py`).
+- `make live` needs a running container and pages that exist today. A site whose variable isn't set is skipped:
 
   ```sh
   LIVE_REDDIT_URL=https://www.reddit.com/r/<sub>/comments/<id>/<slug>/ \
   LIVE_ZILLOW_URL=https://www.zillow.com/homedetails/<slug>/<zpid>_zpid/ \
-  LIVE_AMAZON_URL=https://www.amazon.com/dp/<ASIN> make live
+  LIVE_AMAZON_URL=https://www.amazon.com/dp/<ASIN> \
+  LIVE_REDFIN_URL=https://www.redfin.com/<ST>/<city>/<street>-<zip>/home/<id> \
+  LIVE_REALTOR_URL=https://www.realtor.com/realestateandhomes-detail/<address>_M<id> \
+  LIVE_HOMES_URL=https://www.homes.com/property/<address>/<id>/ make live
   ```
 
   It runs once with `proxy=off` and once with `proxy=on`, and prints the route behind each pass.
+- `make realty` scrapes the pages of one home on the property sites and prints the mapped fields side by side, with a `!` on every field where the sites disagree. A disagreement isn't always the extractor's fault, since two sites can hold different numbers for the same home. It fails when a page gives no record.
+
+  ```sh
+  make realty URLS="https://www.redfin.com/<...>/home/<id> https://www.homes.com/property/<address>/<id>/"
+  make realty FILE=homes.txt    # one home per line: its URLs, separated by spaces
+  ```
+
+  It waits 6 seconds between requests (`REALTY_PAUSE`).
 - `make bots` scrapes the 64 pages of the sharp-search benchmark through the service and prints a score. sharp-search scored 42/64 on its author's network. Scores move with the network and the day. It hasn't been run for this README.
 - `python -m tests.capture <url> <name> [route]` saves a live page into `tests/fixtures/` for `tests/test_extract.py`. The route is `safari` (the default), `chrome`, `firefox`, `slackbot`, or `imessage`. Don't commit a page from a logged-in session, and check anything you save for details about your own network. Amazon pages carry your delivery city and ZIP code in several places, and the `/checkpoint/continue` page has a token. The Amazon fixtures in this repo have placeholders instead.
 
-`tests/test_extract.py` says which of its pages are live captures and which were written by hand. There's no live capture of Reddit's JSON answer or of old.reddit: on the day of testing the first returned 403 and the second served a login page.
+`tests/test_extract.py` and `tests/test_realty.py` say which of their pages are live captures and which were written by hand. The Redfin and Homes.com pages are live. The Realtor.com data isn't a capture, since the service couldn't fetch one. There's no live capture of Reddit's JSON answer or of old.reddit: on the day of testing the first returned 403 and the second served a login page.
 
 ## Limits and non-goals
 
@@ -337,6 +427,7 @@ make bots    # benchmark on 64 pages behind bot detection
 - **No guarantees.** Results depend on your IP and change over time. Site markup changes often. When an extractor returns `null` for a field you can see on the page, capture the page and update the extractor.
 - **Reddit.** Reddit rate-limits requests that aren't logged in, and the service never retries in a loop. `max_comment_requests` multiplies the requests of one scrape, and it uses an endpoint Reddit doesn't document and can change. For heavy use Reddit's OAuth API is the stable route, and it's out of scope here.
 - **Amazon.** See [Status](#status) for the "Continue shopping" block and the price gap. Separately, Amazon doesn't send the lower part of a product page (the full description and the "Product information" table) to clients without JavaScript, so `details` comes from the overview table near the title and `description` is `null`.
+- **Property sites.** The service takes the URL of a home's page, not its address. Each of the three sites turns an address into a page through a search endpoint of its own, and none of them has been tried. A Redfin URL needs its home ID, a Realtor.com URL its `M<id>`, and a Homes.com URL its ID: Realtor.com answers a URL without the ID with "page not found". Realtor.com blocks every route today (see [Status](#status)).
 - **Responsible use.** You're responsible for each site's terms of service and robots rules, and for how fast you send requests.
 
 ## License
