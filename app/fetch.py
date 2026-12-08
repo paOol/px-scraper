@@ -133,7 +133,8 @@ def failure(error, route, limits):
         tunnel = re.search(r"\b(?:response|code) (\d{3})\b", message) if "connect" in lowered or "proxy" in lowered else None
         # The connection to the proxy failed, the proxy asked for auth, or the proxy closed the tunnel.
         if code in (CurlECode.COULDNT_RESOLVE_PROXY, CurlECode.PROXY, CurlECode.COULDNT_CONNECT) or tunnel or "proxy" in lowered:
-            return ProxyError(f"{route.proxy.label} failed: {message}", int(tunnel.group(1)) if tunnel else None)
+            status = int(tunnel.group(1)) if tunnel else None
+            return ProxyError(f"{route.proxy.label} failed: {message}{route.proxy.explain(status)}", status)
     if code == CurlECode.OPERATION_TIMEDOUT and time.monotonic() >= limits.deadline - 0.05:
         return Timeout("could not load the page: timed out")
     if code == CurlECode.COULDNT_RESOLVE_HOST:
@@ -205,7 +206,7 @@ def load(session, route, limits, method, address, data=None, headers=None):
     try:
         status = response.status_code
         if route.proxy and status == 407:
-            raise ProxyError(f"{route.proxy.label} failed: the proxy asks for authentication", status)
+            raise ProxyError(f"{route.proxy.label} failed: the proxy asks for authentication{route.proxy.explain(status)}", status)
         blocks.check_status(status)
         if status >= 400:
             raise HttpError(f"could not load the page: HTTP {status}", status)

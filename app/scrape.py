@@ -80,7 +80,7 @@ def checked(options):
     country = proxy.country(options.proxy_country)
     pool = proxy.pool()
     if mode == "on" and not pool:
-        raise InvalidRequest("proxy=on, but the server has no proxies (PROXY_URLS is empty)")
+        raise InvalidRequest("proxy=on, but the server has no proxies (no ProxyEmpire login, and PROXY_URLS is empty)")
     if country or mode == "on":
         # Raises if the country has no entry.
         if not pool.usable(country):
@@ -154,6 +154,10 @@ def fail(run, route, error, target, last):
     log.debug({"event": "attempt", "attempt": run.attempts, "route": route.describe(), **place(target), "error": error.code, "message": error.message})
     if isinstance(error, Timeout):
         raise error
+    # A sticky session keeps its exit IP for the next scrapes. After a failure at the proxy, or a block
+    # of the browser, the next scrape must get a new one.
+    if route.proxy and (isinstance(error, ProxyError) or (isinstance(error, Blocked) and not route.agent)):
+        proxy.pool().retire(route.proxy)
     if isinstance(error, ProxyError):
         run.dead.add(route.proxy)
         return

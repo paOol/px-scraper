@@ -6,7 +6,7 @@ One URL in, content out. You send a URL, and the service fetches the page, gets 
 - **Bot checks run in a sandbox.** JavaScript challenges are solved offline in Deno with happy-dom, with no file, network, or process access.
 - **Site extractors** return clean JSON for Reddit threads, Amazon products, and Zillow listings.
 - **Shared property records.** Google Maps, Redfin, Realtor.com, and Homes.com use the same address fields, including `address_2` and `zipcode`. The field names follow the [Rizzly Vendor API](https://rizzly.io/api/docs).
-- **Proxies are optional.** The service tries a direct connection first and only then a proxy.
+- **Proxies are optional.** The service tries a direct connection first and only then a proxy. [ProxyEmpire](#proxyempire) needs nothing more than a username and a password.
 
 The fetch core, the renderer, and the solver come from [sharp-search](https://github.com/Belluxx/sharp-search) (MIT). See `NOTICE`.
 
@@ -68,7 +68,7 @@ Only `url` is required.
 | `extractor` | `auto`, `generic`, `none`, `reddit`, `amazon`, `zillow`, `redfin`, `realtor`, `homes`, `google_maps` | `auto` | `auto` picks a site extractor from the URL and falls back to `generic`. `none` turns off `json` and the site-specific fetch plan. Asking for a site extractor that doesn't match the URL returns `invalid_request`. |
 | `browser` | `safari`, `chrome`, `firefox` | `safari` | Browser profile for HTTP fetches. Google Maps uses Firefox with JavaScript enabled. |
 | `proxy` | `auto`, `off`, `on` | from `PROXY_MODE` | See [Proxies](#proxies). `on` with no proxies configured returns `invalid_request`. |
-| `proxy_country` | two-letter country code | `null` | Fills `{country}` in the proxy URL, exactly as you wrote it. |
+| `proxy_country` | two-letter country code | `null` | The country of the exit IP for this scrape. It replaces `PROXYEMPIRE_COUNTRY`, and it fills `{country}` in a `PROXY_URLS` entry exactly as you wrote it. |
 | `fallbacks` | bool | `FALLBACKS` | Try the link-preview user agents (Slackbot, iMessage) when the browser route fails. |
 | `solve_challenges` | bool | `true` | Run JavaScript bot checks through the solver. |
 | `timeout` | seconds, 1 to `MAX_TIMEOUT` | `DEFAULT_TIMEOUT` | Deadline for the whole scrape, across all routes. |
@@ -96,7 +96,7 @@ A successful response (HTTP 200) only has keys for the formats you asked for:
 }
 ```
 
-- `route` is the route that produced the page. `agent` is `null` for the browser, or `slackbot` or `imessage`. `proxy` is `null` for a direct connection, or `proxy-<n>` for entry `n` of `PROXY_URLS`. `challenge` is `true` if the solver had to pass a bot check. `attempts` counts HTTP fetches or one rendered Maps session.
+- `route` is the route that produced the page. `agent` is `null` for the browser, or `slackbot` or `imessage`. `proxy` is `null` for a direct connection, `proxyempire` for the ProxyEmpire account, or `proxy-<n>` for entry `n` of `PROXY_URLS`. `challenge` is `true` if the solver had to pass a bot check. `attempts` counts HTTP fetches or one rendered Maps session.
 - `links` is a list of `{"url", "text"}` and `images` is a list of `{"url", "alt"}`. URLs are absolute and deduplicated.
 - `html` is the body exactly as fetched. `clean_html` is the main content with scripts, menus, and comments removed, keeping only the `href`, `src`, `alt`, `title`, `colspan`, and `rowspan` attributes.
 - If a site extractor read JSON instead of a page (Reddit's JSON endpoint), `html` and `clean_html` are `null` and `warnings` says why.
@@ -279,7 +279,7 @@ What the three property sites sent on 2026-12-04, with 6 seconds between request
 
 ### What hasn't been tested
 
-- Proxy routes against a real provider. The proxy tests run against a local CONNECT proxy.
+- Proxy routes against a real provider. The proxy tests run against a local CONNECT proxy. That goes for ProxyEmpire too: the usernames the service builds follow ProxyEmpire's [connection reference](https://proxyempire.io/docs/connection-reference/) as it stood on 2026-12-07, and the tests check them against the examples there, but none of them has been sent to the real gateway.
 - Amazon's Slackbot fallback through the HTTP API during a real block. In the most recent 3 runs of `make live`, Amazon didn't block the browser route, so the fallback never kicked in. It has been run on live pages with the browser route blocked on purpose, and it runs in `make test` against saved pages.
 - The solver on a live Anubis page (`https://lore.kernel.org/lkml/`), and the `make bots` benchmark. The solver did pass Reddit's JavaScript check live, and it passes a saved copy of that check in `make test`.
 - The Reddit extractor against live responses from the JSON endpoint and old.reddit. Those tests use pages written by hand from the documented structure.
@@ -318,6 +318,85 @@ An HTML page with scripts and no text is treated as a JavaScript bot check. The 
 
 ## Proxies
 
+There are two ways to give the service a proxy: a [ProxyEmpire](#proxyempire) login, or a list of proxy URLs from [any other provider](#other-providers). You can set both, and then they share one pool and take turns.
+
+`PROXY_MODE` decides when a proxy is used. It's `off`, `auto` (direct first, then proxy), or `always` (proxy only), and it defaults to `auto` as soon as a proxy is configured. The `proxy` request option overrides it for a single request.
+
+### ProxyEmpire
+
+```sh
+# .env
+PROXYEMPIRE_USERNAME=r_0123456789
+PROXYEMPIRE_PASSWORD=your-proxy-password
+```
+
+That's a complete setup for a rotating residential or rotating mobile plan. Both values are on the ProxyEmpire dashboard, and each proxy type has a login of its own. With just those two lines:
+
+- The gateway is `v2.proxyempire.io:5000`, over HTTP.
+- **Every scrape gets a new exit IP.** The service puts a fresh session ID in the username for each proxy session, so the redirects, the solver's follow-up request, and the cookies of one scrape all leave from the same IP, and the next scrape leaves from a different one. So does a retry: a scrape that fails on its first IP tries again on a second (`PROXY_RETRIES`).
+- `PROXY_MODE` is `auto`, so a scrape only goes through ProxyEmpire when the direct routes fail. ProxyEmpire bills by the GB, and this keeps the bill down. Set `PROXY_MODE=always` to send everything through it.
+- `route.proxy` in responses and logs reads `proxyempire`.
+
+To see it work, ask for your exit IP a few times. The `ip` should be different on every call:
+
+```sh
+curl -s "localhost:8080/v1/scrape?url=https://ipinfo.io/json&format=text&proxy=on" -H "authorization: Bearer $API_KEY"
+```
+
+#### Rotation
+
+| `PROXYEMPIRE_ROTATION` | What you get |
+| --- | --- |
+| `request` (default) | A new exit IP for every scrape, kept for the whole of that scrape. |
+| `connection` | No session ID at all, so ProxyEmpire picks a new IP for every connection, and one scrape can leave from several IPs. Bot-check cookies are tied to the IP that earned them, so the solver works worse this way. |
+| `sticky` | Scrapes share exit IPs. The service keeps `PROXYEMPIRE_SESSIONS` sessions (1 by default) and hands them out in turn. A session is swapped for a new one when it fails at the proxy or when a site blocks its browser route, so a burned IP doesn't get reused. |
+
+With `sticky`, a session keeps its IP until ProxyEmpire's device goes offline. `PROXYEMPIRE_SESSION_TTL` puts a timer on it: after that many minutes (1 to 120) ProxyEmpire moves the session to a new IP.
+
+#### Settings
+
+Only the first two are required.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `PROXYEMPIRE_USERNAME` | none | The proxy username, on its own. Leave off parameters like `-country-us` or `-sid-a1b2c3d4`: the service adds them, and it won't start if they're already there. |
+| `PROXYEMPIRE_PASSWORD` | none | The proxy password. |
+| `PROXYEMPIRE_TYPE` | `residential` | Which ProxyEmpire product the login belongs to. See [Proxy types](#proxy-types). |
+| `PROXYEMPIRE_SERVER` | the gateway of the type | `host` or `host:port`. A scheme in front (`socks5h://host:port`) sets the protocol too. |
+| `PROXYEMPIRE_PROTOCOL` | `http` | `http`, `socks5` (the service resolves the site's name), or `socks5h` (ProxyEmpire resolves it). |
+| `PROXYEMPIRE_ROTATION` | `request` | `request`, `connection`, or `sticky`. See [Rotation](#rotation). |
+| `PROXYEMPIRE_SESSIONS` | `1` | Only with `sticky`: how many sessions, and so how many exit IPs, are in use at once. |
+| `PROXYEMPIRE_SESSION_TTL` | none | Only with `sticky`: minutes, 1 to 120, until ProxyEmpire changes a session's IP. |
+| `PROXYEMPIRE_COUNTRY` | none | Two-letter country code, such as `us`. |
+| `PROXYEMPIRE_REGION` | none | State or region, such as `california`. |
+| `PROXYEMPIRE_CITY` | none | City, such as `los angeles`. |
+| `PROXYEMPIRE_ISP` | none | ISP, or the carrier on a mobile plan, such as `at&t internet`. |
+| `PROXYEMPIRE_ASN` | none | Network number, such as `7922`. An ASN picks its country by itself. |
+| `PROXYEMPIRE_ZIP` | none | ZIP or postal code. Needs `PROXYEMPIRE_COUNTRY`. |
+| `PROXYEMPIRE_OS` | none | The device behind the exit IP: `windows`, `macos`, `linux`, or `android`. |
+
+Write location values the way ProxyEmpire's Connection Builder shows them. Case and spaces are taken care of: `Los Angeles` goes out as `los+angeles`.
+
+A request's `proxy_country` replaces `PROXYEMPIRE_COUNTRY` for that one scrape. If it names a different country, the region, city, ISP, ASN, and ZIP are left out as well, because they belong to the configured country. `PROXYEMPIRE_OS` stays.
+
+#### Proxy types
+
+| `PROXYEMPIRE_TYPE` | ProxyEmpire product | Default server | Location settings | Rotation |
+| --- | --- | --- | --- | --- |
+| `residential` | Rotating Residential | `v2.proxyempire.io:5000` | all | all three |
+| `mobile` | Rotating Mobile | `v2.proxyempire.io:5000` | all | all three |
+| `datacenter` | Rotating Datacenter | `datacenter.proxyempire.io:9000` | country | all three |
+| `unlimited` | Unlimited Residential | `unlimited.proxyempire.io:5000` | country | all three, without `PROXYEMPIRE_SESSION_TTL` |
+| `static` | ISP Proxies (Static Residential) | `static.proxyempire.io:9000` | none | none: one login is one fixed IP |
+| `dedicated_mobile` | Dedicated Mobile | `mobdedi.proxyempire.io:9000` | none | none: you change the IP from the dashboard |
+
+- A setting the type can't use stops the service at start with a message that names it, rather than being quietly ignored. So does a `PROXYEMPIRE_` variable the service doesn't know, which is usually a typo. To switch ProxyEmpire off, empty the username and the password. The other settings can stay.
+- The datacenter gateway calls the United Kingdom `uk`. The service turns `gb` into `uk` for that type and sends the code as you wrote it for the others.
+- A `static` login is one IP. If you have several, give one of them here and list the rest in `PROXY_URLS`.
+- When ProxyEmpire refuses the login (HTTP 407), the `proxy_error` message says which settings to check. A 403 or 502 from the gateway means the login was fine and ProxyEmpire didn't reach the site. It only opens ports 80 and 443 by default.
+
+### Other providers
+
 ```sh
 # .env
 PROXY_URLS=http://user-session-{session}:password@gate.provider.example:7000
@@ -327,15 +406,16 @@ PROXY_MODE=auto
 - `PROXY_URLS` is a comma-separated list. Supported schemes are `http`, `https`, `socks5`, and `socks5h`. Entries are used round-robin.
 - `{session}` is replaced with a fresh random ID (8 hex characters) for each proxy session. Most residential providers read a session ID out of the username to keep you on one exit IP.
 - `{country}` is replaced with the request's `proxy_country`. Entries containing `{country}` are only used for requests that set it.
-- `PROXY_MODE` is `off`, `auto` (direct first, then proxy), or `always` (proxy only). It defaults to `auto` when `PROXY_URLS` is set. The `proxy` request option overrides it for a single request.
+
+### Rules for every proxy
 
 A few rules the service sticks to:
 
 - Requests can't supply their own proxy URL. curl connects to proxies without the public-IP check, so a caller-supplied proxy would be a way into internal addresses.
-- One route, one exit IP. Redirects, the solver's follow-up request, and cookies all stay on the same proxy session, because bot-check cookies are tied to the IP that earned them.
+- One route, one exit IP. Redirects, the solver's follow-up request, and cookies all stay on the same proxy session, because bot-check cookies are tied to the IP that earned them. (`PROXYEMPIRE_ROTATION=connection` gives that up on purpose.)
 - Tunnel proxies only. curl uses `CONNECT` for every target, so the TLS handshake is end to end and the site sees the browser fingerprint. "Unblocker" products that terminate TLS themselves are out of scope, and certificate checks are never turned off.
 - The target still has to resolve to a public IP on a proxy route. That's only a first filter there, since the proxy resolves the host again.
-- Logs and responses only ever show `proxy-<n>`, never the proxy URL.
+- Logs and responses only ever show `proxyempire` or `proxy-<n>`, never the proxy URL, the username, or the password.
 - A failure at the proxy itself (connection error, HTTP 407, a closed tunnel) isn't treated as a site block. The service moves to the next session, and if they all fail that way the answer is `proxy_error`.
 
 Worth knowing:
@@ -359,8 +439,9 @@ Worth knowing:
 | `FALLBACKS` | `true` | Default for the `fallbacks` option |
 | `CHALLENGE_SECONDS` | `10` | Solver timeout |
 | `CHALLENGE_KB` | `786432` | Solver memory limit (`ulimit -d`) |
-| `PROXY_URLS` | empty | See [Proxies](#proxies) |
-| `PROXY_MODE` | `auto` if `PROXY_URLS` is set, else `off` | See [Proxies](#proxies) |
+| `PROXYEMPIRE_USERNAME`, `PROXYEMPIRE_PASSWORD` | none | A ProxyEmpire login. See [ProxyEmpire](#proxyempire) for these and the 13 optional `PROXYEMPIRE_` settings. |
+| `PROXY_URLS` | empty | See [Other providers](#other-providers) |
+| `PROXY_MODE` | `auto` if a proxy is set, else `off` | See [Proxies](#proxies) |
 | `PROXY_RETRIES` | `2` | Proxy sessions per scrape |
 | `LOG_LEVEL` | `info` | `debug` also writes one line per attempt |
 

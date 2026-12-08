@@ -3,6 +3,8 @@
 import os
 from dataclasses import dataclass, field
 
+from . import proxyempire
+
 PROXY_MODES = ("off", "auto", "always")
 LOG_LEVELS = ("debug", "info", "warning", "error")
 
@@ -56,6 +58,7 @@ class Settings:
     challenge_kb: int = 768 << 10
     challenge_bin: str = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "challenge")
     proxy_urls: list = field(default_factory=list)
+    proxyempire: object = None  # a proxyempire.Account, or None without a ProxyEmpire login
     proxy_mode: str = "off"
     proxy_retries: int = 2
     log_level: str = "info"
@@ -64,11 +67,15 @@ class Settings:
     def from_env(cls, env=None):
         env = os.environ if env is None else env
         proxy_urls = [entry.strip() for entry in _text(env, "PROXY_URLS").split(",") if entry.strip()]
-        proxy_mode = _text(env, "PROXY_MODE", "auto" if proxy_urls else "off").lower()
+        try:
+            account = proxyempire.from_env(env)
+        except ValueError as error:
+            raise ConfigError(str(error)) from None
+        proxy_mode = _text(env, "PROXY_MODE", "auto" if proxy_urls or account else "off").lower()
         if proxy_mode not in PROXY_MODES:
             raise ConfigError(f"PROXY_MODE must be one of {', '.join(PROXY_MODES)}, not {proxy_mode!r}")
-        if proxy_mode == "always" and not proxy_urls:
-            raise ConfigError("PROXY_MODE=always needs PROXY_URLS")
+        if proxy_mode == "always" and not proxy_urls and not account:
+            raise ConfigError("PROXY_MODE=always needs a proxy: set PROXYEMPIRE_USERNAME and PROXYEMPIRE_PASSWORD, or PROXY_URLS")
         log_level = _text(env, "LOG_LEVEL", "info").lower()
         if log_level not in LOG_LEVELS:
             raise ConfigError(f"LOG_LEVEL must be one of {', '.join(LOG_LEVELS)}, not {log_level!r}")
@@ -86,6 +93,7 @@ class Settings:
             challenge_seconds=_number(env, "CHALLENGE_SECONDS", 10, float, least=1),
             challenge_kb=_number(env, "CHALLENGE_KB", 768 << 10, least=1),
             proxy_urls=proxy_urls,
+            proxyempire=account,
             proxy_mode=proxy_mode,
             proxy_retries=_number(env, "PROXY_RETRIES", 2, least=1),
             log_level=log_level,

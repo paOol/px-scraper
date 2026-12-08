@@ -115,7 +115,7 @@ class Api(unittest.TestCase):
             ({}, "url"), ({"url": URL, "formats": ["pdf"]}, "formats"), ({"url": URL, "formats": []}, "formats"), ({"url": URL, "formats": "markdown"}, "formats"),
             ({"url": URL, "unknown": 1}, "unknown"), ({"url": URL, "extractor": "ebay"}, "extractor"), ({"url": URL, "browser": "opera"}, "browser"),
             ({"url": URL, "proxy": "http://127.0.0.1:8080"}, "proxy"), ({"url": URL, "proxy": "on"}, "the server has no proxies"),
-            ({"url": URL, "proxy_country": "xyz"}, "two-letter"), ({"url": URL, "proxy_country": "de"}, "no proxy entry has {country}"),
+            ({"url": URL, "proxy_country": "xyz"}, "two-letter"), ({"url": URL, "proxy_country": "de"}, "no proxy entry takes a country"),
             ({"url": URL, "timeout": 0}, "timeout must be from 1 to 90"), ({"url": URL, "timeout": 91}, "timeout"), ({"url": URL, "timeout": "soon"}, "timeout"),
             ({"url": URL, "max_bytes": 100}, "max_bytes must be from 1024"), ({"url": URL, "max_bytes": 1 << 30}, "max_bytes"),
             ({"url": URL, "headers": {"user-agent": "x"}}, "header 'user-agent' is not allowed"), ({"url": URL, "headers": {"cookie": "a=1\r\nx: y"}}, "cookie"),
@@ -383,6 +383,26 @@ class Configuration(unittest.TestCase):
         self.assertEqual((found.api_key, found.proxy_urls, found.proxy_mode, found.fallbacks, found.max_bytes, found.log_level),
                          ("key", ["http://a.test:1", "http://b.test:2"], "auto", False, 2048, "debug"))
         self.assertEqual(Settings.from_env({"PROXY_URLS": "http://a.test:1", "PROXY_MODE": "always"}).proxy_mode, "always")
+
+    def test_proxyempire_login(self):
+        login = {"PROXYEMPIRE_USERNAME": "r_user", "PROXYEMPIRE_PASSWORD": "secret-word"}
+        self.assertIsNone(Settings.from_env({}).proxyempire)
+        found = Settings.from_env(login)
+        self.assertEqual((found.proxy_mode, found.proxy_urls, found.proxyempire.username, found.proxyempire.host), ("auto", [], "r_user", "v2.proxyempire.io"))
+        self.assertEqual(Settings.from_env({**login, "PROXY_MODE": "always"}).proxy_mode, "always")
+        self.assertEqual(Settings.from_env({**login, "PROXY_MODE": "off"}).proxy_mode, "off")
+        for env in [{"PROXYEMPIRE_USERNAME": "r_user"}, {**login, "PROXYEMPIRE_TYPE": "fast"}, {**login, "PROXYEMPIRE_TTL": "30"}]:
+            with self.subTest(env), self.assertRaises(ConfigError) as raised:
+                Settings.from_env(env)
+            self.assertNotIn("secret-word", str(raised.exception))
+        # A local address: the start of the service resolves the gateway, and the tests have no network.
+        local = Settings.from_env({**login, "PROXYEMPIRE_SERVER": "127.0.0.1:7000"}).proxyempire
+        with mock.patch.object(settings, "proxyempire", local), self.assertLogs("scraper", level="INFO") as logs:
+            with TestClient(main.create_app()):
+                pass
+        start = next(record.msg for record in logs.records if isinstance(record.msg, dict) and record.msg.get("event") == "start")
+        self.assertEqual((start["proxies"], start["proxyempire"]), (1, {"type": "residential", "rotation": "request"}))
+        self.assertNotIn("secret-word", " ".join(str(record.msg) for record in logs.records))
 
     def test_values_that_the_service_cannot_use(self):
         for env in [{"MAX_CONCURRENCY": "many"}, {"MAX_CONCURRENCY": "0"}, {"FALLBACKS": "maybe"}, {"PROXY_MODE": "sometimes"}, {"PROXY_MODE": "always"},

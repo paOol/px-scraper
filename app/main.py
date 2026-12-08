@@ -65,7 +65,7 @@ class ScrapeRequest(BaseModel):
     extractor: Extractor = Field(default="auto", description="`auto` picks a site extractor by URL, else `generic`. `none` turns off `json` and the site-specific fetch plan.")
     browser: Browser = Field(default="safari", description="Browser profile for HTTP fetches. Google Maps automatically uses JavaScript-enabled Firefox.")
     proxy: Proxy | None = Field(default=None, description="`auto`, `off`, or `on`. The default comes from PROXY_MODE.")
-    proxy_country: str | None = Field(default=None, description="A two-letter country code. It fills `{country}` in the proxy URL.")
+    proxy_country: str | None = Field(default=None, description="A two-letter country code for the exit IP. It replaces PROXYEMPIRE_COUNTRY, and it fills `{country}` in a PROXY_URLS entry.")
     fallbacks: bool | None = Field(default=None, description="Try the link-preview user agents. The default comes from FALLBACKS.")
     solve_challenges: bool = Field(default=True, description="Run JavaScript bot checks in the solver.")
     timeout: float | None = Field(default=None, description="Seconds for the whole scrape, with all routes. From 1 to MAX_TIMEOUT.")
@@ -114,7 +114,8 @@ async def lifespan(app):
     if not settings.api_key:
         log.warning("ALLOW_UNAUTHENTICATED is true and API_KEY is empty: every caller can use the service")
     pool.warn()
-    log.info({"event": "start", "max_concurrency": settings.max_concurrency, "proxy_mode": settings.proxy_mode, "proxies": len(pool.entries)})
+    log.info({"event": "start", "max_concurrency": settings.max_concurrency, "proxy_mode": settings.proxy_mode, "proxies": len(pool.entries),
+              "proxyempire": settings.proxyempire.describe() if settings.proxyempire else None})
     yield
 
 

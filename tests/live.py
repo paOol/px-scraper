@@ -109,7 +109,7 @@ def main():
             if not answer.get("ok"):
                 error = answer.get("error") or {}
                 if proxy == "on" and "the server has no proxies" in (error.get("message") or ""):
-                    print(f"  skip  {name}: the server has no proxies (PROXY_URLS is empty)")
+                    print(f"  skip  {name}: the server has no proxies (no ProxyEmpire login, and PROXY_URLS is empty)")
                 else:
                     print(f"  FAIL  {name}: {error.get('code')}: {error.get('message')} (route {json.dumps(answer.get('route'))})")
                 continue
